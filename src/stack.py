@@ -20,6 +20,9 @@ from .parts.network import C4NetworkExports
 from .parts.appconfig import C4AppConfigExports
 from .parts.srce_network import C4SRCENetworkExports
 from .foursight_api_policy import apply_to_chalice_config, configured_source_cidrs
+from .foursight_srce_runtime import (apply_to_package, check_queue_name, configured_runtime_options,
+                                     configured_runtime_scope, search_domain_from_url, summary as runtime_summary)
+from dcicutils.common import REGION as COMMON_REGION
 
 # Version string identifies template capabilities. Ref:
 # https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/format-version-structure.html
@@ -357,6 +360,10 @@ class C4FoursightSMAHTSRCEStack(C4FoursightSMAHTStack):
             self.trial_creds = get_trial_creds(env_name)
             # Validated here so a bad value fails before anything is packaged; None = unrestricted.
             self.api_source_cidrs = configured_source_cidrs()
+            # foursight.managed_check_queue / least_privilege_iam / schedules_enabled; all off = chalice as is.
+            self.runtime_options = configured_runtime_options()
+            if self.runtime_options.least_privilege_iam:
+                search_domain_from_url(ConfigManager.get_config_setting(Settings.FOURSIGHT_ES_URL, default=None))
         # Skip C4FoursightSMAHTStack.__init__ (which re-runs the regular network lookup);
         # call the grandparent (BaseC4Stack) directly with the values we just resolved.
         BaseC4Stack.__init__(self, description=description, name=name, tags=tags, account=account)
@@ -369,6 +376,11 @@ class C4FoursightSMAHTSRCEStack(C4FoursightSMAHTStack):
             env_name = ConfigManager.get_config_setting(Settings.ENV_NAME)
             identity = Names.foursight_application_configuration_secret(env_name)
             PRINT(f"Using default Foursight IDENTITY for FoursightSRCE deployment: {identity}")
+        runtime_scope = None
+        if self.runtime_options.least_privilege_iam:
+            # Scoped to the identity actually deployed, so --foursight-identity moves the secret grant with it.
+            with ConfigManager.validate_and_source_configuration():
+                runtime_scope = configured_runtime_scope(identity, self.global_env_bucket, COMMON_REGION)
         self.PackageDeploy.build_config_and_package(
             args,
             identity=identity,
@@ -382,11 +394,16 @@ class C4FoursightSMAHTSRCEStack(C4FoursightSMAHTStack):
             subnet_ids=self.subnet_ids,
             trial_creds=self.trial_creds,
             api_source_cidrs=self.api_source_cidrs,
+            runtime_options=self.runtime_options,
+            runtime_scope=runtime_scope,
         )
 
     class PackageDeploy(PackageDeploy_from_core):
 
         CONFIG_BASE = foursight_config_base('foursight-smaht')
+        #: The git layer the deployed SRCE Foursight functions (python3.11, Amazon Linux 2) use. foursight-core
+        #: 5.10 defaults to an Amazon Linux 2023 layer in another account; 5.8 defaulted to this one.
+        CONFIG_BASE['layers'] = ['arn:aws:lambda:us-east-1:553035198032:layer:git:11']
 
         config_dir = dirname(dirname(__file__))
         PRINT(f"Config dir: {config_dir}")
@@ -417,6 +434,8 @@ class C4FoursightSMAHTSRCEStack(C4FoursightSMAHTStack):
             # that core's build_config() is about to write; chalice then embeds it in the API
             # definition, so a change produces a new API deployment on both stages.
             api_source_cidrs = kwargs.pop('api_source_cidrs', None)
+            runtime_options = kwargs.pop('runtime_options', None)
+            runtime_scope = kwargs.pop('runtime_scope', None)
             policy_file = apply_to_chalice_config(cls.CONFIG_BASE, dirname(cls.get_config_filepath()),
                                                   api_source_cidrs)
             if policy_file:
@@ -425,4 +444,13 @@ class C4FoursightSMAHTSRCEStack(C4FoursightSMAHTStack):
             package_args.stack = cls.PACKAGE_GROUP_TARGET
             # super(), not PackageDeploy_from_core: `cls` must stay bound to this subclass so
             # CONFIG_BASE / get_config_filepath() / build_config() remain the SRCE ones.
-            return super().build_config_and_package(package_args, **kwargs)
+            result = super().build_config_and_package(package_args, **kwargs)
+            if runtime_options is not None:
+                stage = kwargs.get('stage') or args.stage
+                template = apply_to_package(
+                    kwargs.get('output_file') or args.output_file, runtime_options,
+                    stack_name=kwargs['stack_name'], scope=runtime_scope,
+                    queue_name=check_queue_name(cls.CONFIG_BASE['app_name'], stage))
+                if template:
+                    PRINT(f"Applied {', '.join(runtime_summary(runtime_options))} to {template}")
+            return result
