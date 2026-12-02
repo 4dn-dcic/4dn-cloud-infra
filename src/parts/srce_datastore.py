@@ -33,6 +33,10 @@ class C4SRCEDatastore(C4SRCEDatastoreBase, C4Datastore):
     # C4SRCEDatastoreBase, which src/names.py also uses to compute this stack's names before
     # orchestration (setup-remaining-secrets). Keeping one source stops the two from drifting.
 
+    # SRCE portals and Foursight store their access keys in the system bucket with SSE-C (load-access-keys,
+    # s3Utils.get_key); S3 blocks SSE-C by default on new buckets, so SRCE allows it unless explicitly set false.
+    SYSTEM_BUCKET_ALLOW_SSE_C_DEFAULT = True
+
     def build_template(self, template: Template) -> Template:
         template = super().build_template(template)
         # Patch the IAM stack name parameter to default to the shared main stack.
