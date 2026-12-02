@@ -211,6 +211,10 @@ class Settings:
     # Opt-in (foursight-srce only): public CIDRs allowed to invoke the Foursight API; see
     # src/foursight_api_policy.py. Unset leaves the API unrestricted, as before.
     FOURSIGHT_API_SOURCE_CIDRS = 'foursight.api_source_cidrs'
+    # Opt-in (foursight-srce only), see src/foursight_srce_runtime.py. Unset leaves chalice's output as is.
+    FOURSIGHT_MANAGED_CHECK_QUEUE = 'foursight.managed_check_queue'  # bool, default false
+    FOURSIGHT_LEAST_PRIVILEGE_IAM = 'foursight.least_privilege_iam'  # bool, default false; needs the queue
+    FOURSIGHT_SCHEDULES_ENABLED = 'foursight.schedules_enabled'      # bool, default true
 
     # Sentieon Options
     SENTIEON_SSH_KEY = 'sentieon.ssh_key'

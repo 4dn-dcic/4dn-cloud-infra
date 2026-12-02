@@ -136,6 +136,10 @@ Other relevant keys:
 * ``foursight.api_source_cidrs`` - restricts the ``foursight-srce`` API to callers from these public
   CIDRs (for example an institution's VPN egress). See `Restricting the Foursight API by source
   address`_. Unset leaves the API open as before.
+* ``foursight.managed_check_queue`` / ``foursight.least_privilege_iam`` / ``foursight.schedules_enabled`` -
+  the ``foursight-srce`` stack owns its check queue, gives each Foursight role only what its function
+  uses, and keeps the schedules disabled. See `Foursight runtime shape (SRCE)`_. Unset leaves chalice's
+  output unchanged.
 
 Deploy order
 ------------
@@ -279,6 +283,63 @@ before reaching a Lambda; Okta sign-in, Lambda code, permissions and schedules a
 * **Removing it.** Delete the setting and reprovision. Afterwards confirm with
   ``aws apigateway get-rest-api`` that no policy remains: CloudFormation's overwrite import is not
   shown here to clear an API-level policy.
+
+Foursight runtime shape (SRCE)
+------------------------------
+
+By default chalice gives all twelve Foursight roles the broad, shared ``.chalice/policy-prod.json``,
+leaves the check queue for Foursight to create at runtime, and enables every schedule. Three
+``foursight-srce``-only settings (all booleans, default off) post-process the packaged
+``sam.yaml`` instead (``src/foursight_srce_runtime.py``)::
+
+    "foursight.managed_check_queue": true,
+    "foursight.least_privilege_iam": true,
+    "foursight.schedules_enabled": false
+
+* ``foursight.managed_check_queue`` adds ``FoursightCheckQueue``: the queue Foursight looks up
+  (``<app name>-<stage>-check_queue``), with Foursight's own attributes (900 s visibility, 1 h
+  retention) and SQS-managed encryption. Foursight then never needs ``sqs:CreateQueue``.
+* ``foursight.least_privilege_iam`` (requires the managed queue and ``foursight.es_url``) replaces
+  each role's inline policy with log writes to the stack's own ``/aws/lambda`` log groups and the
+  Lambda VPC ENI actions; the API handler's inline policy also carries its sign-in/UI reads. The
+  runtime grants are three separate attached ``AWS::IAM::Policy`` resources: API handler, check
+  runner, and one shared by the schedule roles. Each is scoped to this deployment's Foursight
+  secret (the identity actually deployed), env/results buckets, the portal access key and
+  ``known_accounts`` objects in the system bucket, the search domain named by ``foursight.es_url``
+  and its results index, the stack's queue and its check-runner function. Not granted: account-wide
+  secret listing, administrative check actions (ECS redeploy, RDS snapshot, search scaling,
+  ``iam:PassRole``) and portal-queue access; granting any of those is a separate decision.
+* ``foursight.schedules_enabled: false`` creates every scheduled function's rule ``DISABLED``.
+  Enabling them later is removing the setting (or ``true``) and reprovisioning: a change set that
+  should show only the rules' ``State``.
+* **Do not tidy the generated names.** Policy names, statement IDs and statement order are those of
+  the deployed stack, including the ``...Runtime125`` logical IDs and the inert-stage statement IDs.
+  A role's inline policy is a property of the role; changing it makes CloudFormation re-evaluate
+  role, function, rule and permission, which shows every schedule's ``Lambda::Permission`` as a
+  conditional replacement. Later grants belong in the attached policies, which nothing depends on.
+* **Before executing a change set,** check it shows no replacement and touches only what the
+  settings change. The check-runner ARN in the attached policies is ``Fn::GetAtt CheckRunner.Arn``
+  (CloudFormation generates the function name), so against a stack deployed with the literal ARN the
+  three attached policies show an in-place modify with the same resolved value.
+* **Build environment.** Chalice takes the Lambda runtime from the interpreter that packages it, so
+  build with Python 3.11 to keep the functions on ``python3.11``. The SRCE variant pins the
+  Amazon Linux 2 ``git:11`` layer, which foursight-core 5.10 no longer defaults to.
+
+**Operator handoff: runtime state the template cannot hold.** Record each in the deployment
+receipts; none belongs in this repository.
+
+* **KMS grants.** The datastore key policy has no account-root statement, so IAM policies cannot
+  grant its use. Each Foursight role needs a KMS grant on the datastore key: decrypt and describe
+  for the API handler and schedule roles, plus generate-data-key and encrypt for the check runner.
+  Grants are bound to the role, so any role replacement needs fresh grants (and the old ones
+  retired). The template keeps role logical IDs stable so that does not happen on an update.
+* **Foursight GAC values** (``ENCODED_ES_SERVER``, sign-in and signing values) are set in the
+  Foursight application configuration secret, never by this repository; the AppConfig stack must
+  not be re-executed over them.
+* **Global-env bucket entries** (the ecosystem and env objects) are written once with
+  ``assure-global-env-bucket`` and are shared with the portal.
+* **System Summary** needs the ``known_accounts`` object in the system bucket (SSE-C, written with
+  the GAC's encryption key) and an IAM account alias, which Foursight uses as the account name.
 
 Closed ECS bootstrap stage
 --------------------------

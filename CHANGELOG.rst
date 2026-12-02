@@ -246,6 +246,16 @@ Optional TLS listener and CrowdStrike Falcon sidecar (both off by default)
   redeploys both stages. Validated (no empty, ``/0``, private or malformed entries); never replaces
   a stage's existing policy. Unset leaves the chalice config unchanged.
 
+* ``foursight.managed_check_queue`` / ``foursight.least_privilege_iam`` /
+  ``foursight.schedules_enabled`` -- ``foursight-srce`` only, default off: a stack-owned check queue;
+  per-role least-privilege grants (creation needs inline, runtime grants in separate attached
+  API-handler, check-runner and schedule policies, scoped from configuration); schedules created
+  disabled. Reproduces the deployed SRCE Foursight stack. Unset leaves chalice's output unchanged.
+
+* Pin ``foursight-core`` 5.10.5.1b10 (Okta sign-in) and ``awscli<1.46``, with the lock the SRCE
+  Foursight package was built from; ``foursight-srce`` keeps the Amazon Linux 2 ``git:11`` layer.
+  The other Foursight variants pick up foursight-core 5.10's default layer, as master already does.
+
 Additive changes to shared stacks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
