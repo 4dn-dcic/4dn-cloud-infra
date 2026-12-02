@@ -101,6 +101,13 @@ Other relevant keys:
   CloudFormation's defaults: an update that replaces RDS or a domain deletes it without a snapshot.
 * ``s3.retention_policy`` - ``Delete`` or ``Retain`` for both attributes of every datastore S3
   bucket and their S3 encryption key, so the files and the key that decrypts them outlive the stack.
+* ``s3.bucket.system.allow_sse_c`` - whether the ``<env>-application-system`` bucket accepts SSE-C writes.
+  The portal's ``load-access-keys`` writes, and Foursight/dcicutils read, the access keys there with SSE-C
+  (``S3_ENCRYPT_KEY``), which S3 now blocks by default on new buckets (``PutObject`` fails with AccessDenied).
+  **Default ``true`` for ``srce-datastore``**: the bucket gets an explicit SSE-S3 (``AES256``, no bucket key)
+  default with ``BlockedEncryptionTypes: [NONE]``. Only the system bucket changes; the KMS-encrypted buckets
+  are untouched. ``false`` restores the previous template (S3 defaults); other values are rejected. The shared
+  (non-SRCE) datastore defaults to ``false`` and synthesizes unchanged.
 * ``elasticsearch.private_subnet`` - which ``db.private.subnets`` entry (``A``, ``B``, ...) the
   OpenSearch domains use; default ``A``. Some Availability Zones offer no OpenSearch (or RDS)
   instance types - check with ``aws opensearch list-instance-type-details --retrieve-azs`` and
