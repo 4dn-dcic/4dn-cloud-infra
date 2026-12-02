@@ -32,6 +32,7 @@ The real-world failing command was ``cli provision foursight-smaht --upload-chan
 networking. ``test_non_srce_foursight_*`` below covers exactly that path.
 """
 import argparse
+from copy import deepcopy
 import json
 import os
 import re
@@ -43,6 +44,7 @@ from unittest import mock
 from troposphere import Template
 
 from src.base import ConfigManager
+from src.foursight_srce_package import build_with_core
 from src.constants import Settings
 from src.part import C4Tags, C4Account
 from src.parts.network import C4Network, C4NetworkExports
@@ -668,24 +670,29 @@ def package_foursight(package_deploy_class, provision_target):
         return 0
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        config_path = os.path.join(tmpdir, 'config.json')
+        chalice_dir = os.path.join(tmpdir, '.chalice')
+        os.makedirs(chalice_dir)
+        config_path = os.path.join(chalice_dir, 'config.json')
         output_dir = os.path.join(tmpdir, 'out')
         os.makedirs(output_dir)
         # The shape src/cli.py hands to package_foursight_stack(): argparse's namespace, whose
         # .stack is the provision target the operator typed.
         args = argparse.Namespace(stack=provision_target, merge_template=None,
                                   output_file=output_dir, stage='prod', trial=True)
+        options = dict(identity='C4AppConfigSmahtDevSrceFoursight',
+                       stack_name='c4-foursight-srce-stack',
+                       merge_template=None, output_file=output_dir, stage='prod', trial=True,
+                       global_env_bucket='smaht-srce-foursight-envs',
+                       security_ids=['sg-0srceapplication1'], subnet_ids=APP_PRIVATE_SUBNETS,
+                       trial_creds={'S3_ENCRYPT_KEY': 'x'})
         with mock.patch('foursight_core.deploy.subprocess_call', record), \
                 mock.patch.object(package_deploy_class, 'get_config_filepath',
-                                  classmethod(lambda cls: config_path)):
-            package_deploy_class.build_config_and_package(
-                args,
-                identity='C4AppConfigSmahtDevSrceFoursight',
-                stack_name='c4-foursight-srce-stack',
-                merge_template=None, output_file=output_dir, stage='prod', trial=True,
-                global_env_bucket='smaht-srce-foursight-envs',
-                security_ids=['sg-0srceapplication1'], subnet_ids=APP_PRIVATE_SUBNETS,
-                trial_creds={'S3_ENCRYPT_KEY': 'x'})
+                                  classmethod(lambda cls: config_path)), pytest.MonkeyPatch.context() as patch:
+            if provision_target == 'foursight-srce':
+                patch.chdir(tmpdir)
+                build_with_core(deepcopy(package_deploy_class.CONFIG_BASE), args, options)
+            else:
+                package_deploy_class.build_config_and_package(args, **options)
         with open(config_path) as fp:
             config = json.load(fp)
     groups = [command[command.index('--with') + 1] for command in calls if '--with' in command]

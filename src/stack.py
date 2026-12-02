@@ -19,7 +19,8 @@ from .parts.datastore import C4DatastoreExports
 from .parts.network import C4NetworkExports
 from .parts.appconfig import C4AppConfigExports
 from .parts.srce_network import C4SRCENetworkExports
-from .foursight_api_policy import apply_to_chalice_config, configured_source_cidrs
+from .foursight_api_policy import configured_source_cidrs
+from .foursight_srce_package import build_pinned_package
 from .foursight_srce_runtime import (apply_to_package, check_queue_name, configured_runtime_options,
                                      configured_runtime_scope, search_domain_from_url, summary as runtime_summary)
 from dcicutils.common import REGION as COMMON_REGION
@@ -422,49 +423,16 @@ class C4FoursightSMAHTSRCEStack(C4FoursightSMAHTStack):
         config_dir = dirname(dirname(__file__))
         PRINT(f"Config dir: {config_dir}")
 
-        #: The provision target whose poetry group this deployment needs. `foursight-srce` packages
-        #: the same application library as `foursight-smaht`, so it must export the same group.
-        PACKAGE_GROUP_TARGET = 'foursight-smaht'
-
         @classmethod
         def build_config_and_package(cls, args, **kwargs):
-            """ Present a package-group target `foursight_core` recognizes, and nothing else.
-
-                `foursight_core.deploy.Deploy.build_config_and_package()` picks the poetry group --
-                and so which application library lands in the chalice package -- by matching
-                `args.stack` against a hardcoded list of provision targets that knows only
-                'foursight-smaht'. 'foursight-srce' is not in that list, so it fell through to the
-                foursight_cgap group and shipped a SMaHT `app.py` (which imports `chalicelib_smaht`)
-                on top of foursight-cgap's dependencies; the Lambda then failed at startup with
-                `Runtime.ImportModuleError: No module named 'chalicelib_smaht'`.
-
-                Rather than broaden that default group or pin an unreleased foursight-core, hand
-                core a copy of the arguments whose `stack` it can classify. The copy is local to
-                this call: the caller's `args.stack` -- the real deploy target, used for the
-                CloudFormation stack name, the change-set upload and error messages -- stays
-                'foursight-srce'.
-            """
-            # foursight.api_source_cidrs: set (or clear) the API resource policy in the chalice config
-            # that core's build_config() is about to write; chalice then embeds it in the API
-            # definition, so a change produces a new API deployment on both stages.
             api_source_cidrs = kwargs.pop('api_source_cidrs', None)
             runtime_options = kwargs.pop('runtime_options', None)
             runtime_scope = kwargs.pop('runtime_scope', None)
-            policy_file = apply_to_chalice_config(cls.CONFIG_BASE, dirname(cls.get_config_filepath()),
-                                                  api_source_cidrs)
-            if policy_file:
-                PRINT(f"Restricting the Foursight API to {len(api_source_cidrs)} source CIDR(s): {policy_file}")
-            package_args = copy.copy(args)
-            package_args.stack = cls.PACKAGE_GROUP_TARGET
-            # super(), not PackageDeploy_from_core: `cls` must stay bound to this subclass so
-            # CONFIG_BASE / get_config_filepath() / build_config() remain the SRCE ones.
-            result = super().build_config_and_package(package_args, **kwargs)
-            if runtime_options is not None:
-                stage = kwargs.get('stage') or args.stage
-                template = apply_to_package(
-                    kwargs.get('output_file') or args.output_file, runtime_options,
-                    stack_name=kwargs['stack_name'], scope=runtime_scope,
-                    queue_name=check_queue_name(cls.CONFIG_BASE['app_name'], stage))
-                if template:
-                    PRINT(f"Applied {', '.join(runtime_summary(runtime_options))} to {template}")
-            return result
+            with build_pinned_package(copy.deepcopy(cls.CONFIG_BASE), args, api_source_cidrs, **kwargs) as output:
+                if runtime_options is not None:
+                    stage = kwargs.get('stage') or args.stage
+                    template = apply_to_package(
+                        output, runtime_options, stack_name=kwargs['stack_name'], scope=runtime_scope,
+                        queue_name=check_queue_name(cls.CONFIG_BASE['app_name'], stage))
+                    if template:
+                        PRINT(f"Applied {', '.join(runtime_summary(runtime_options))} to sam.yaml")

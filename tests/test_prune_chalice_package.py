@@ -88,6 +88,21 @@ def test_default_pruning_keeps_runtime_and_variant_packages(tmp_path):
     assert "Archive:" in result.stdout
 
 
+def test_srce_pruning_keeps_deployment_dependencies_and_removes_tests(tmp_path):
+    archive = tmp_path / "package.zip"
+    make_archive(archive)
+
+    result = run_script("--keep-deployment-deps", str(archive))
+
+    assert result.returncode == 0, result.stderr
+    archive_names = names(archive)
+    assert "awacs/__init__.py" in archive_names
+    assert "awacs-1.0.dist-info/METADATA" in archive_names
+    assert "troposphere/__init__.py" in archive_names
+    assert "troposphere-4.0.dist-info/METADATA" in archive_names
+    assert "awacs/tests/test_nested.py" not in archive_names
+
+
 def test_dry_run_reports_removals_without_changing_archive(tmp_path):
     archive = tmp_path / "package.zip"
     make_archive(archive)

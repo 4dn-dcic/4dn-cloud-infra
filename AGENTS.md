@@ -45,7 +45,7 @@ This file is the project's committed home for project-intrinsic agent knowledge:
   group exported into `requirements.txt`. Any *new* Foursight target is therefore silently packaged as
   CGAP while `app.py` imports whichever `chalicelib_*` its runtime env implies — a `Runtime.ImportModuleError`
   at Lambda startup, not a packaging error. A new variant must present a name that classifier knows;
-  `C4FoursightSMAHTSRCEStack.PackageDeploy.build_config_and_package` (`src/stack.py`) is the pattern.
+  `build_with_core` (`src/foursight_srce_package.py`) presents the SRCE build as SMaHT.
 - **Synthesis is not hermetic: config resolves through `os.environ`.**
   `ConfigManager.get_config_setting()` reads `os.environ` inside `validate_and_source_configuration()`,
   which sources `custom/config.json` + `custom/secrets.json` *over* the ambient environment. Any

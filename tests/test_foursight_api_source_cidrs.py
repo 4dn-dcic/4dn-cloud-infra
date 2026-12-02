@@ -18,6 +18,7 @@ from unittest import mock
 
 from src.base import ConfigManager
 from src.constants import Settings
+from src import foursight_srce_package
 from src.foursight_api_policy import (POLICY_FILE_NAME, FoursightApiSourceCidrsError, apply_to_chalice_config,
                                       configured_source_cidrs, parse_source_cidrs, source_cidr_policy)
 from src.foursight_srce_runtime import RuntimeOptions
@@ -91,23 +92,50 @@ def test_policy_is_the_standard_source_ip_pattern_on_every_stage_method_and_path
 # The chalice config the SRCE package path writes
 # ---------------------------------------------------------------------------------------------
 
-def package_srce(api_source_cidrs, tmpdir, **extra):
-    """ Run the real SRCE build_config_and_package() with only subprocesses and the config path
-        stubbed; return the chalice config it wrote. """
+def package_srce(api_source_cidrs, tmpdir):
+    """Run the staging path and stub the pinned interpreter so CI needs only Python 3.10."""
     package_deploy = C4FoursightSMAHTSRCEStack.PackageDeploy
-    config_path = os.path.join(tmpdir, 'config.json')
+    project = Path(tmpdir) / 'pinned'
+    python = project / '.venv/bin/python'
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.touch()
+    for name in ('pyproject.toml', 'poetry.lock'):
+        (project / name).touch()
     args = argparse.Namespace(stack='foursight-srce', merge_template=None, output_file=tmpdir,
-                              stage='prod', trial=True)
-    with mock.patch('foursight_core.deploy.subprocess_call', return_value=0), \
-            mock.patch.object(package_deploy, 'get_config_filepath', classmethod(lambda cls: config_path)):
+                              stage='prod', trial=True, prune_kwargs={'skip_prune': True})
+    policy_path = Path(tmpdir) / POLICY_FILE_NAME
+
+    def run(command, *, cwd, env, input, text, check):
+        assert command[0] == str(python)
+        assert cwd != foursight_srce_package.PROJECT_DIR
+        assert env['VIRTUAL_ENV'] == str(project / '.venv')
+        config, package_args, options = json.loads(input)
+        assert options['trial_creds'] == {'trial': True}
+        assert package_args['stack'] == 'foursight-srce'
+        with pytest.MonkeyPatch.context() as patch:
+            patch.chdir(cwd)
+            foursight_srce_package.build_with_core(config, argparse.Namespace(**package_args), options)
+        (Path(tmpdir) / 'config.json').write_bytes((cwd / '.chalice/config.json').read_bytes())
+        policy_path.unlink(missing_ok=True)
+        policy = cwd / '.chalice' / POLICY_FILE_NAME
+        if policy.exists():
+            policy_path.write_bytes(policy.read_bytes())
+        output = Path(package_args['output_file'])
+        output.mkdir()
+        (output / 'sam.yaml').touch()
+        (output / 'deployment.zip').touch()
+        (cwd / 'requirements.txt').write_text('foursight-smaht==0.8.11\n')
+
+    with mock.patch.object(foursight_srce_package, 'PACKAGE_PROJECT', project), \
+            mock.patch.object(foursight_srce_package.subprocess, 'run', side_effect=run), \
+            mock.patch('foursight_core.deploy.subprocess_call', return_value=0):
         package_deploy.build_config_and_package(
             args, identity='C4AppConfigTestFoursight', stack_name='c4-foursight-srce-test-stack',
             merge_template=None, output_file=tmpdir, stage='prod', trial=True,
             global_env_bucket='test-foursight-envs', security_ids=['sg-0aaaaaaaaaaaaaaa1'],
             subnet_ids=['subnet-0aaaaaaaaaaaaaaa1'], trial_creds={'S3_ENCRYPT_KEY': 'x'},
-            api_source_cidrs=api_source_cidrs, **extra)
-    with open(config_path) as fp:
-        return json.load(fp)
+            api_source_cidrs=api_source_cidrs)
+    return json.loads((Path(tmpdir) / 'config.json').read_text())
 
 
 @pytest.fixture
@@ -222,8 +250,9 @@ def deployed_api(tmp_path, cidrs):
         def load(self):
             return {}
 
-    cfn = transform(sam, {'AWS::Region': 'us-east-1', 'AWS::AccountId': '123456789012',
-                          'AWS::Partition': 'aws'}, NoManagedPolicies())['Resources']
+    with mock.patch.dict(os.environ, {'AWS_DEFAULT_REGION': 'us-east-1'}):
+        cfn = transform(sam, {'AWS::Region': 'us-east-1', 'AWS::AccountId': '123456789012',
+                              'AWS::Partition': 'aws'}, NoManagedPolicies())['Resources']
     by_type = {}
     for logical_id, resource in cfn.items():
         by_type.setdefault(resource['Type'], {})[logical_id] = resource['Properties']

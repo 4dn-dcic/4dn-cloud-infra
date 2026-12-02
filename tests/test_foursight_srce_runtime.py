@@ -344,8 +344,10 @@ def package_and_transform(tmp_path, options):
         def load(self):
             return {}
 
-    return sam, transform(sam, {'AWS::Region': 'us-east-1', 'AWS::AccountId': ACCOUNT, 'AWS::Partition': 'aws'},
-                          NoManagedPolicies())['Resources']
+    with mock.patch.dict(os.environ, {'AWS_DEFAULT_REGION': 'us-east-1'}):
+        cfn = transform(sam, {'AWS::Region': 'us-east-1', 'AWS::AccountId': ACCOUNT, 'AWS::Partition': 'aws'},
+                        NoManagedPolicies())['Resources']
+    return sam, cfn
 
 
 def dependencies(resource):

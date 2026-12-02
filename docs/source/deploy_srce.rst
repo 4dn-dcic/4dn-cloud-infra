@@ -321,9 +321,20 @@ leaves the check queue for Foursight to create at runtime, and enables every sch
   settings change. The check-runner ARN in the attached policies is ``Fn::GetAtt CheckRunner.Arn``
   (CloudFormation generates the function name), so against a stack deployed with the literal ARN the
   three attached policies show an in-place modify with the same resolved value.
-* **Build environment.** Chalice takes the Lambda runtime from the interpreter that packages it, so
-  build with Python 3.11 to keep the functions on ``python3.11``. The SRCE variant pins the
-  Amazon Linux 2 ``git:11`` layer, which foursight-core 5.10 no longer defaults to.
+* **Build environment.** Set up the packaging environment once from the repository root. Chalice
+  imports the application during packaging and takes the Lambda runtime from the interpreter
+  running that build. The SRCE lock includes the deployed Okta-capable core and keeps Lambda on
+  Python 3.11 with the Amazon Linux 2 ``git:11`` layer::
+
+      env -u VIRTUAL_ENV -u CONDA_PREFIX POETRY_VIRTUALENVS_CREATE=true POETRY_VIRTUALENVS_IN_PROJECT=true \
+          poetry -C foursight_development/srce-package env use python3.11
+      env -u VIRTUAL_ENV -u CONDA_PREFIX POETRY_VIRTUALENVS_CREATE=true POETRY_VIRTUALENVS_IN_PROJECT=true \
+          poetry -C foursight_development/srce-package install --sync --no-root --only main,foursight_smaht
+
+  ``cli provision foursight-srce`` uses that environment to export requirements and run Chalice in
+  a temporary project. The normal pruning controls apply. This build retains the ``awacs`` and
+  ``troposphere`` packages shipped in the deployed artifact. Other provisioning targets use the
+  repository's root environment and standard pruning.
 
 **Operator handoff: runtime state the template cannot hold.** Record each in the deployment
 receipts; none belongs in this repository.

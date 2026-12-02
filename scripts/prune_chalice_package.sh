@@ -21,13 +21,15 @@ SCRIPT_NAME="$(basename "$0")"
 DRY_RUN=0
 REPORT=0
 VARIANT="all"
+KEEP_DEPLOYMENT_DEPS=0
 
 usage() {
     cat >&2 <<EOF
-usage: $SCRIPT_NAME [--dry-run] [--report] [--variant VARIANT] path-to-chalice-zip-file
+usage: $SCRIPT_NAME [--dry-run] [--report] [--variant VARIANT] [--keep-deployment-deps] path-to-chalice-zip-file
 
 VARIANT is one of: all, cgap, fourfront, smaht (foursight-* aliases are accepted).
 The existing one-argument invocation is equivalent to --variant all.
+--keep-deployment-deps preserves awacs and troposphere and is used by the pinned SRCE build.
 EOF
 }
 
@@ -44,6 +46,10 @@ while (($#)); do
             ;;
         --report)
             REPORT=1
+            shift
+            ;;
+        --keep-deployment-deps)
+            KEEP_DEPLOYMENT_DEPS=1
             shift
             ;;
         --variant)
@@ -294,8 +300,10 @@ done < <(find "$WORK_DIR" -type d \( -name examples -o -name tests -o -name test
 # are runtime content in deployed packages. Do not add transitive dependencies here merely because
 # they look large: many are shared by Foursight and removing them is not safe without runtime
 # evidence.
-remove_deployment_package "awacs" "awacs"
-remove_deployment_package "troposphere" "troposphere"
+if (( ! KEEP_DEPLOYMENT_DEPS )); then
+    remove_deployment_package "awacs" "awacs"
+    remove_deployment_package "troposphere" "troposphere"
+fi
 
 if [[ "$VARIANT" != "all" ]]; then
     selected="chalicelib_$VARIANT"

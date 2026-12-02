@@ -252,9 +252,9 @@ Optional TLS listener and CrowdStrike Falcon sidecar (both off by default)
   API-handler, check-runner and schedule policies, scoped from configuration); schedules created
   disabled. Reproduces the deployed SRCE Foursight stack. Unset leaves chalice's output unchanged.
 
-* Pin ``foursight-core`` 5.10.5.1b10 (Okta sign-in) and ``awscli<1.46``, with the lock the SRCE
-  Foursight package was built from; ``foursight-srce`` keeps the Amazon Linux 2 ``git:11`` layer.
-  The other Foursight variants pick up foursight-core 5.10's default layer, as master already does.
+* Build ``foursight-srce`` in a separate Python 3.11 environment using the deployed package lock,
+  which includes ``foursight-core`` 5.10.5.1b10 (Okta sign-in) and ``awscli`` 1.45.64. The package
+  keeps the Amazon Linux 2 ``git:11`` layer. The root lock continues to serve the other variants.
 
 Additive changes to shared stacks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

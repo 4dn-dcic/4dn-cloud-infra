@@ -1,0 +1,63 @@
+# Separate lock for the deployed SMaHT SRCE Lambda. The root project has its own lock.
+[tool.poetry]
+name = "4dn-cloud-infra-srce-package"
+version = "4.5.0"
+description = "Pinned inputs for packaging the SMaHT SRCE Foursight Lambda"
+authors = ["4DN-DCIC Team <4dn-dcic@gmail.com>"]
+
+[tool.poetry.dependencies]
+# Chalice is problematic with Python 3.11 (cffi package won't install and required at run-time).
+python = ">=3.10,<3.13"
+awacs = "^2.0.0"
+# <1.46 and the foursight-core pin below reproduce the deployed SRCE Foursight package (foursight-srce).
+awscli = ">=1.33.29,<1.46"
+boto3 = "^1.34.147"
+botocore = "^1.34.147"
+chalice = "^1.29.0"
+cffi = "^1.15.1"
+dcicutils = "^8.16.6"
+
+# pyrsistent = "^0.17.3"
+# We don't want to use python-levenshtein if at all possible. See me or Andy for details. -kmp 17-Aug-2021
+# python-levenshtein = "^0.12.2"
+pbkdf2 = "1.3"
+#submit-cgap = "1.3.0"
+magma-suite = "^3.6.0"
+prettytable = "3.3.0"
+tibanna = "^5.4.3"
+tibanna-ff = "^3.5.0"
+tqdm = ">=4.62.3"
+troposphere = "^4.7.0"
+
+# Foursight ...
+
+# Exact: 5.10.5.1b10 carries the Okta sign-in the SRCE Foursight deployments run; 5.8 has none.
+foursight-core = "5.10.5.1b10"
+
+# Define poetry "groups" for foursight-cgap and foursight, named foursight_cgap and
+# foursight_fourfront, respectively. This is so we can conditionally include either but
+# not both in the Chalice package (via foursight_core/deploy.py). dmichaels/2022-11-01.
+
+[tool.poetry.group.foursight_smaht.dependencies]
+foursight-smaht = "^0.8.10"
+
+[tool.poetry.group.foursight_cgap.dependencies]
+foursight-cgap = "^4.7.0"
+
+[tool.poetry.group.foursight_fourfront.dependencies]
+foursight = "^4.9.14"
+
+[tool.poetry.dev-dependencies]
+jupyter = "1.0.0"
+#numpy = "1.21.6"  # added to allow to lock, last viable version for 3.7 - Will July 21 2022
+#pandas = "1.3.5"  # added to allow to lock, last viable version for 3.7 - Will July 21 2022
+cfn-flip = "1.2.3"  # do we need to specify this explicitly? -kmp 27-Jul-2021
+cfn-lint = "^0.86.4"  # a secondary check that catches more things than standard validate - Will 4/1/2021
+boto3-stubs = "^1.34.147"
+botocore-stubs = "^1.34.147"
+# Linting generally
+flake8 = ">=3.9.2"
+mock = "^4.0.3"
+# pygments is used by PyCharm
+pygments = ">=2.10.0"
+pytest = ">=5.1.2"  # 5.1.2 is needed by foursight-cgap, but otherwise we'd be happier for a higher version
