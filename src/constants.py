@@ -49,6 +49,10 @@ class Settings:
     S3_BUCKET_ORG = 's3.bucket.org'  # was 'ENCODED_S3_BUCKET_ORG'
     S3_BUCKET_ECOSYSTEM = 's3.bucket.ecosystem'
     S3_BUCKET_ENCRYPTION = 's3.bucket.encryption'
+    # Whether the application system bucket accepts SSE-C writes (strict boolean). The portal/Foursight access-key
+    # contract (load-access-keys, s3Utils.get_key) stores objects there with SSE-C, which S3 now blocks by default for
+    # new buckets. Default: off for the shared datastore, on for SRCE (C4SRCEDatastore).
+    S3_SYSTEM_BUCKET_ALLOW_SSE_C = 's3.bucket.system.allow_sse_c'
 
     APP_KIND = 'app.kind'
     APP_DEPLOYMENT = 'app.deploy'
