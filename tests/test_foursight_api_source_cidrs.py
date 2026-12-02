@@ -20,6 +20,7 @@ from src.base import ConfigManager
 from src.constants import Settings
 from src.foursight_api_policy import (POLICY_FILE_NAME, FoursightApiSourceCidrsError, apply_to_chalice_config,
                                       configured_source_cidrs, parse_source_cidrs, source_cidr_policy)
+from src.foursight_srce_runtime import RuntimeOptions
 from src.stack import C4FoursightSMAHTSRCEStack
 
 CIDR_A = '192.0.2.10/32'
@@ -167,6 +168,7 @@ def test_the_stack_validates_at_construction_and_passes_the_cidrs_to_packaging()
     stack.security_ids, stack.subnet_ids = ['sg-0aaaaaaaaaaaaaaa1'], ['subnet-0aaaaaaaaaaaaaaa1']
     stack.global_env_bucket, stack.trial_creds = 'test-foursight-envs', {}
     stack.api_source_cidrs = [CIDR_A]
+    stack.runtime_options = RuntimeOptions()  # foursight-srce runtime opt-ins all off
     args = argparse.Namespace(foursight_identity='C4AppConfigTestFoursight', merge_template=None,
                               output_file='out', stage='prod', trial=True)
     with mock.patch.object(C4FoursightSMAHTSRCEStack.PackageDeploy, 'build_config_and_package') as package:
