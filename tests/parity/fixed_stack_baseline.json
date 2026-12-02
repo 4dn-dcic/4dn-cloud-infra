@@ -1,9 +1,9 @@
 {
  "environment": {
-  "troposphere": "4.9.0"
+  "troposphere": "4.11.0"
  },
  "generated_under": {
-  "python": "3.11"
+  "python": "3.10"
  },
  "matrix": {
   "cgap-blue-green": {

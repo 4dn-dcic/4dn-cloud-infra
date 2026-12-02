@@ -279,6 +279,18 @@ Documentation and tests
   ``tests/test_fixed_stack_parity.py`` (the deployment-boundary lock described above). All offline:
   no AWS API calls, no live CloudFormation validation.
 
+4.4.2
+=====
+
+* Add opt-in Foursight Chalice pruning controls to ``provision`` for dry-run
+  previews, detailed reports, application-variant selection, and troubleshooting
+  bypasses. Dry runs do not upload packages or create change sets.
+
+4.4.1
+=====
+
+* Update some versions. Relock.
+* commented out cgap foursight and submitr to allow lock
 
 4.4.0
 =====
