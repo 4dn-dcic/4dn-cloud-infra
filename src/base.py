@@ -127,13 +127,7 @@ class ConfigManager:
         #       cover that special case, it should suffice (and use fewer environment variables) to only worry
         #       about ENV_NAME. -kmp 24-Jun-2021
         env_name = ConfigManager.get_config_setting(Settings.ENV_NAME)
-        env_part = f"{env_name}-"
-        # The org_name is allowed to be missing or empty if none desired.
-        org_name = ConfigManager.get_config_setting(Settings.S3_BUCKET_ORG, default=None)
-        org_part = f"{org_name}-" if org_name else ""
-        ecosystem_name = ConfigManager.get_config_setting(Settings.S3_BUCKET_ECOSYSTEM, default=DEFAULT_ECOSYSTEM)
-        ecosystem_part = f"{ecosystem_name}-" if ecosystem_name else ""
-        app_kind = ConfigManager.get_config_setting(Settings.APP_KIND)
+        ConfigManager.get_config_setting(Settings.APP_KIND)  # still required (raises if missing), though unused
         base_prefix = f"{env_name}-"
         foursight_prefix = f"{base_prefix}foursight-"
         application_prefix = f"{base_prefix}application-"
@@ -199,6 +193,14 @@ class ConfigManager:
         """
         with io.open(filename) as fp:
             config = json.load(fp)
+            # NOTE (CLN-10): values MUST be stringified here because the config is later sourced
+            # into the process environment via override_environ() (see validate_and_source_
+            # configuration), and os.environ values can only be strings. A consequence is that a
+            # JSON *list* value (e.g. "private.subnets": ["subnet-a", "subnet-b"]) becomes its
+            # Python repr string "['subnet-a', 'subnet-b']". Consumers of list-valued settings must
+            # therefore parse the string back into a list -- see _parse_subnet_ids in
+            # src/parts/srce_network.py, which accepts a JSON array, a Python-repr string, or a
+            # comma-separated string. Comma-separated is the documented, least-surprising form.
             # config = {k: v and str(v) for k, v in config.items()}
             config = {k: str(v) if v is not None else None for k, v in config.items()}
             return config
@@ -352,6 +354,49 @@ class ConfigManager:
             return list(results.values())
         else:
             return results
+
+    @classmethod
+    def find_stack_exports(cls, export_name_or_pred, value_only=False):
+        """ Like find_stack_outputs, but matches an output's CloudFormation *export name* rather
+            than its output key -- i.e. the same string Fn::ImportValue resolves.
+
+            These are two different identifiers for the same output. The output key is the
+            template's logical id ('C4SRCENetworkMainApplicationSecurityGroup'), which depends on
+            the stack's title token and camelized sharing qualifier. The export name is
+            '<stack name>-<export id>' ('c4-srce-network-main-stack-ApplicationSecurityGroup'),
+            which is what C4Exports.export() writes and C4Exports.import_value() reads. Consumers
+            that resolve cross-stack values at deploy time (the ECS stacks) use the export name;
+            anything that must resolve literal IDs *before* deploy (Foursight, via chalice) should
+            match the same export name so both mechanisms agree by construction.
+
+            Outputs with no export carry no 'ExportName', so a predicate must tolerate None.
+
+            Note this reads the same DescribeStacks data as find_stack_outputs -- it needs no
+            additional API surface or IAM permission.
+        """
+        results = {}
+        for stack in cls._cloudformation().stacks.all():
+            for found in find_associations(stack.outputs or [], ExportName=export_name_or_pred):
+                results[found['ExportName']] = found['OutputValue']
+        if value_only:
+            return list(results.values())
+        else:
+            return results
+
+    @classmethod
+    def find_stack_outputs_by_stack(cls, key_or_pred):
+        """ Like find_stack_outputs, but keeps the owning stack, as {stack_name: {OutputKey: value}}.
+
+            find_stack_outputs() flattens matches from every stack in the account into one result,
+            which silently merges outputs that belong to different stacks -- and therefore, for
+            network stacks, to different VPCs. Callers that need all matches to come from a single
+            stack use this and refuse a result spanning more than one.
+        """
+        results = {}
+        for stack in cls._cloudformation().stacks.all():
+            for found in find_associations(stack.outputs or [], OutputKey=key_or_pred):
+                results.setdefault(stack.name, {})[found['OutputKey']] = found['OutputValue']
+        return results
 
     @classmethod
     def find_stack_output(cls, key_or_pred, value_only=False):

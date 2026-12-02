@@ -1,11 +1,10 @@
-import json
 import re
 
 from dcicutils.cloudformation_utils import camelize
 from dcicutils.misc_utils import as_seconds
 from troposphere import (
     Join, Ref, Template, Tags, Parameter, Output, GetAtt,
-    AccountId
+    AccountId, AWSProperty
 )
 # from troposphere.elasticsearch import (  No longer used post ES7 update
 #     Domain, ElasticsearchClusterConfig,
@@ -37,6 +36,17 @@ from .application_configuration_secrets import ApplicationConfigurationSecrets
 from .network import C4NetworkExports
 from .iam import C4IAMExports
 from ..names import Names
+
+
+class BlockedEncryptionTypes(AWSProperty):
+    """ AWS::S3::Bucket ServerSideEncryptionRule.BlockedEncryptionTypes, which the pinned troposphere does not model.
+        EncryptionType is a list of "NONE" or "SSE-C"; ["NONE"] means no server-side encryption type is blocked. """
+    props = {'EncryptionType': ([str], True)}
+
+
+class ServerSideEncryptionRuleWithBlockedTypes(ServerSideEncryptionRule):
+    """ ServerSideEncryptionRule plus the BlockedEncryptionTypes property. """
+    props = {**ServerSideEncryptionRule.props, 'BlockedEncryptionTypes': (BlockedEncryptionTypes, False)}
 
 
 class C4DatastoreExports(C4Exports, C4DatastoreExportsMixin):
@@ -88,6 +98,14 @@ class C4Datastore(C4DatastoreBase, C4Part):
     @classmethod
     def rds_postgres_version(cls):
         return ConfigManager.get_config_setting(Settings.RDS_POSTGRES_VERSION, default=cls.DEFAULT_RDS_POSTGRES_VERSION)
+
+    @classmethod
+    def rds_postgres_version_for_instance(cls, requested=None):
+        """The separately built parameter group and instance must use one configured version."""
+        configured = cls.rds_postgres_version()
+        if requested is not None and requested != configured:
+            raise ValueError('Set rds.postgres_version instead of overriding only the RDS instance version')
+        return configured
 
     @classmethod
     def rds_postgres_major_version(cls):
@@ -245,7 +263,11 @@ class C4Datastore(C4DatastoreBase, C4Part):
                 template.add_resource(bucket)  # must be added before policy
                 template.add_resource(self.force_encryption_bucket_policy(bucket_name, bucket))
             else:  # do not set the policy if encryption is not enabled OR we are the system bucket
-                bucket = self.build_s3_bucket(bucket_name, include_lifecycle=use_lifecycle_policy)
+                bucket = self.build_s3_bucket(
+                    bucket_name, include_lifecycle=use_lifecycle_policy,
+                    bucket_encryption=(self.build_system_bucket_sse_c_encryption()
+                                       if export_name == C4DatastoreExports.APPLICATION_SYSTEM_BUCKET
+                                       and self.system_bucket_allows_sse_c() else None))
                 template.add_resource(bucket)
             template.add_output(self.output_s3_bucket(export_name, bucket_name))
 
@@ -331,6 +353,35 @@ class C4Datastore(C4DatastoreBase, C4Part):
             ]
         )
 
+    # Whether the application system bucket accepts SSE-C writes when s3.bucket.system.allow_sse_c is unset.
+    SYSTEM_BUCKET_ALLOW_SSE_C_DEFAULT = False
+
+    @classmethod
+    def system_bucket_allows_sse_c(cls) -> bool:
+        """ The s3.bucket.system.allow_sse_c setting (true/false), or SYSTEM_BUCKET_ALLOW_SSE_C_DEFAULT when unset.
+            Raises on any other value rather than silently leaving SSE-C blocked or allowed. """
+        value = ConfigManager.get_config_setting(Settings.S3_SYSTEM_BUCKET_ALLOW_SSE_C,
+                                                 default=cls.SYSTEM_BUCKET_ALLOW_SSE_C_DEFAULT)
+        if value is True or value is False:
+            return value
+        raise ValueError(f'{Settings.S3_SYSTEM_BUCKET_ALLOW_SSE_C} must be true or false, not {value!r}.')
+
+    @staticmethod
+    def build_system_bucket_sse_c_encryption() -> BucketEncryption:
+        """ Default encryption for the application system bucket when it must accept SSE-C writes: the S3 default
+            (SSE-S3/AES256, no bucket key) made explicit, with no encryption type blocked. Access keys in the system
+            bucket are written and read with SSE-C (snovault load-access-keys, dcicutils s3Utils.get_key), which
+            S3 rejects when the bucket blocks SSE-C. """
+        return BucketEncryption(
+            ServerSideEncryptionConfiguration=[
+                ServerSideEncryptionRuleWithBlockedTypes(
+                    ServerSideEncryptionByDefault=ServerSideEncryptionByDefault(SSEAlgorithm="AES256"),
+                    BucketKeyEnabled=False,
+                    BlockedEncryptionTypes=BlockedEncryptionTypes(EncryptionType=["NONE"]),
+                )
+            ]
+        )
+
     @staticmethod
     def build_s3_bucket_encryption(s3_key_id) -> BucketEncryption:
         """ Builds a bucket encryption option for our s3 buckets using the created KMS key """
@@ -383,27 +434,31 @@ class C4Datastore(C4DatastoreBase, C4Part):
         )
 
     def build_s3_bucket(self, bucket_name, access_control=Private, include_lifecycle=True,
-                        s3_encrypt_key_ref=None, versioning=True) -> Bucket:
+                        s3_encrypt_key_ref=None, versioning=True, bucket_encryption=None) -> Bucket:
         """ Creates an S3 bucket under the given name/access control permissions.
             See troposphere.s3 for access control options.
 
             Pass a ref to the created KMS key in order to enable KMS encryption on this bucket.
             Note that this change may require changes to our upload/download URLs.
+            Alternatively pass an explicit bucket_encryption (not both).
         """
+        if s3_encrypt_key_ref is not None and bucket_encryption is not None:
+            raise ValueError('Pass s3_encrypt_key_ref or bucket_encryption, not both.')
         # bucket_name_parts = bucket_name.split('-')
         bucket_kwargs = {
             "BucketName": bucket_name,
             "AccessControl": access_control,
             "LifecycleConfiguration": self.build_s3_lifecycle_policy() if include_lifecycle else None,
             "BucketEncryption":
-                self.build_s3_bucket_encryption(s3_encrypt_key_ref) if s3_encrypt_key_ref is not None else None,
+                self.build_s3_bucket_encryption(s3_encrypt_key_ref) if s3_encrypt_key_ref is not None
+                else bucket_encryption,
             "VersioningConfiguration": VersioningConfiguration(Status='Enabled') if versioning else None,
         }
-        return Bucket(
+        return self.apply_retention_policy(Bucket(
             self.build_s3_bucket_resource_name(bucket_name),
             Tags=self.tags.cost_tag_obj(),
             **{k: v for k, v in bucket_kwargs.items() if v is not None}  # do not pass kwargs that are None
-        )
+        ), Settings.S3_RETENTION_POLICY, allowed=('Delete', 'Retain'))
 
     def output_s3_bucket(self, export_name, bucket_name: str) -> Output:
         """ Builds an output for the given export_name/Bucket resource """
@@ -450,7 +505,7 @@ class C4Datastore(C4DatastoreBase, C4Part):
         """
         env_name = ConfigManager.get_config_setting(Settings.ENV_NAME)
         logical_id = self.name.logical_id(camelize(env_name) + 'S3EncryptKey')
-        return Key(
+        return self.apply_retention_policy(Key(
             logical_id,
             Description=f'Key for encrypting sensitive S3 files for {env_name} environment',
             KeyPolicy={
@@ -491,7 +546,7 @@ class C4Datastore(C4DatastoreBase, C4Part):
             },
             KeySpec='SYMMETRIC_DEFAULT',  # (AES-256-GCM)
             Tags=self.tags.cost_tag_array()
-        )
+        ), Settings.S3_RETENTION_POLICY, allowed=('Delete', 'Retain'))
 
     # XXX: This is no longer used, see the appconfig stack - Will 23 June 2023
     # def application_configuration_secret(self) -> Secret:
@@ -542,14 +597,14 @@ class C4Datastore(C4DatastoreBase, C4Part):
         env_name = ConfigManager.get_config_setting(Settings.ENV_NAME)
         logical_id = self.name.logical_id(self.rds_instance_name(env_name))  # was env_name
         secret_string_logical_id = self.rds_secret_logical_id()
-        return DBInstance(
+        return self.apply_retention_policy(DBInstance(
             logical_id,
             AllocatedStorage=storage_size or ConfigManager.get_config_setting(Settings.RDS_STORAGE_SIZE,
                                                                               default=self.DEFAULT_RDS_STORAGE_SIZE),
             DBInstanceClass=instance_size or ConfigManager.get_config_setting(Settings.RDS_INSTANCE_SIZE,
                                                                               default=self.DEFAULT_RDS_INSTANCE_SIZE),
             Engine='postgres',
-            EngineVersion=postgres_version or self.DEFAULT_RDS_POSTGRES_VERSION,
+            EngineVersion=self.rds_postgres_version_for_instance(postgres_version),
             # was logical_id,
             DBInstanceIdentifier=ConfigManager.get_config_setting(Settings.RDS_NAME, default=None) or f"rds-{env_name}",
             DBName=db_name or ConfigManager.get_config_setting(Settings.RDS_DB_NAME, default=self.DEFAULT_RDS_DB_NAME),
@@ -573,7 +628,34 @@ class C4Datastore(C4DatastoreBase, C4Part):
                 ':SecretString:password}}'
             ]),
             Tags=self.tags.cost_tag_array(name=logical_id),
-        )
+        ), Settings.RDS_RETENTION_POLICY, allowed=('Delete', 'Retain', 'Snapshot'))
+
+    @classmethod
+    def opensearch_subnet_export(cls) -> str:
+        """ The private subnet export the OpenSearch domain(s) use: PrivateSubnetA unless
+            elasticsearch.private_subnet names another letter of the network stack's private subnets. """
+        letter = ConfigManager.get_config_setting(Settings.ES_PRIVATE_SUBNET, default=None)
+        if letter is None:
+            return C4NetworkExports.PRIVATE_SUBNETS[0]
+        exports = C4NetworkExports.PRIVATE_SUBNETS
+        index = ord(letter.upper()) - ord('A') if isinstance(letter, str) and len(letter) == 1 else -1
+        if not 0 <= index < len(exports):
+            raise ValueError(f'{Settings.ES_PRIVATE_SUBNET} must be one letter A-{chr(ord("A") + len(exports) - 1)},'
+                             f' not {letter!r}.')
+        return exports[index]
+
+    @staticmethod
+    def apply_retention_policy(resource, setting, *, allowed):
+        """ Sets both DeletionPolicy and UpdateReplacePolicy from the given config setting, if it is set.
+            Unset leaves the resource exactly as before (CloudFormation's defaults apply). """
+        policy = ConfigManager.get_config_setting(setting, default=None)
+        if policy is None:
+            return resource
+        if policy not in allowed:
+            raise ValueError(f'{setting} must be one of {", ".join(allowed)}, not {policy!r}.')
+        resource.DeletionPolicy = policy
+        resource.UpdateReplacePolicy = policy
+        return resource
 
     def output_rds_url(self, resource: DBInstance) -> Output:
         """ Outputs RDS URL """
@@ -660,13 +742,14 @@ class C4Datastore(C4DatastoreBase, C4Part):
                 SubnetIds=[
                     # TODO: Is this right? Just one subnet? -kmp 14-Aug-2021
                     # self.NETWORK_EXPORTS.import_value(C4NetworkExports.PRIVATE_SUBNET_A),
-                    self.NETWORK_EXPORTS.import_value(C4NetworkExports.PRIVATE_SUBNETS[0]),
+                    self.NETWORK_EXPORTS.import_value(self.opensearch_subnet_export()),
                 ],
             ),
             Tags=self.tags.cost_tag_obj(name=domain_name),
             **options,
         )
-        return domain
+        # Snapshot is not a valid DeletionPolicy for AWS::OpenSearchService::Domain.
+        return self.apply_retention_policy(domain, Settings.ES_RETENTION_POLICY, allowed=('Delete', 'Retain'))
 
     def output_es_url(self, resource: OSDomain, export_name=C4DatastoreExports.ES_URL) -> Output:
         """ Outputs ES URL """

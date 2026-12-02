@@ -1,3 +1,4 @@
+import copy
 import logging
 import os
 import sys
@@ -17,10 +18,31 @@ from .part import C4Name, C4Tags, C4Account, C4Part, StackNameMixin
 from .parts.datastore import C4DatastoreExports
 from .parts.network import C4NetworkExports
 from .parts.appconfig import C4AppConfigExports
+from .parts.srce_network import C4SRCENetworkExports
+from .foursight_api_policy import configured_source_cidrs
+from .foursight_srce_package import build_pinned_package
+from .foursight_srce_runtime import (apply_to_package, check_queue_name, configured_runtime_options,
+                                     configured_runtime_scope, search_domain_from_url, summary as runtime_summary)
+from dcicutils.common import REGION as COMMON_REGION
 
 # Version string identifies template capabilities. Ref:
 # https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/format-version-structure.html
 CLOUD_FORMATION_VERSION = '2010-09-09'
+
+
+def foursight_config_base(app_name):
+    """ Per-subclass copy of the vendored chalice CONFIG_BASE for one Foursight variant.
+
+        This must be a DEEP copy. ``dict(PackageDeploy_from_core.CONFIG_BASE, app_name=...)``
+        copies only the top level, so every Foursight variant used to share one
+        ``CONFIG_BASE['stages']`` dict -- and ``foursight_core.deploy.Deploy.build_config()``
+        mutates that dict in place, writing ``security_group_ids`` / ``subnet_ids`` /
+        ``environment_variables`` into it. Sharing it means the SRCE variant's Application-VPC
+        networking would leak into the non-SRCE variants' chalice config (and vice versa) whenever
+        more than one variant is constructed in a single process, which is exactly the cross-VPC
+        divergence the SRCE Foursight stack is supposed to make impossible.
+    """
+    return dict(copy.deepcopy(PackageDeploy_from_core.CONFIG_BASE), app_name=app_name)
 
 
 class BaseC4Stack:
@@ -202,8 +224,7 @@ class C4FoursightCGAPStack(BaseC4FoursightStack):
 
     class PackageDeploy(PackageDeploy_from_core):
 
-        CONFIG_BASE = PackageDeploy_from_core.CONFIG_BASE
-        CONFIG_BASE['app_name'] = 'foursight-cgap'
+        CONFIG_BASE = foursight_config_base('foursight-cgap')
 
         config_dir = dirname(dirname(__file__))
         PRINT(f"Config dir: {config_dir}")
@@ -267,8 +288,7 @@ class C4FoursightFourfrontStack(BaseC4FoursightStack):
 
     class PackageDeploy(PackageDeploy_from_core):
 
-        CONFIG_BASE = PackageDeploy_from_core.CONFIG_BASE
-        CONFIG_BASE['app_name'] = 'foursight-fourfront'
+        CONFIG_BASE = foursight_config_base('foursight-fourfront')
 
         config_dir = dirname(dirname(__file__))
         PRINT(f"Config dir: {config_dir}")
@@ -324,8 +344,95 @@ class C4FoursightSMAHTStack(C4FoursightCGAPStack):
 
     class PackageDeploy(PackageDeploy_from_core):
 
-        CONFIG_BASE = PackageDeploy_from_core.CONFIG_BASE
-        CONFIG_BASE['app_name'] = 'foursight-smaht'
+        CONFIG_BASE = foursight_config_base('foursight-smaht')
 
         config_dir = dirname(dirname(__file__))
         PRINT(f"Config dir: {config_dir}")
+
+
+class C4FoursightSMAHTSRCEStack(C4FoursightSMAHTStack):
+    """ Foursight-SMaHT variant for SRCE deployments. Uses the SRCE Application VPC stack
+        (C4SRCENetworkExports) for VPC/subnet/security-group lookups, mirroring how
+        C4SRCEECSApplication swaps its NETWORK_EXPORTS.
+
+        Runs alongside the existing 'foursight-smaht' stack: a different STACK_NAME_TOKEN
+        gives it a distinct CFN stack name (`c4-foursight-srce-<env>-stack`), and it
+        defaults to the parallel foursight configuration secret produced by the appconfig
+        stack so its identity does not collide with the portal's GAC.
+    """
+    STACK_NAME_TOKEN = "foursight-srce"
+    STACK_TITLE_TOKEN = "FoursightSRCE"
+    SHARING = 'env'
+
+    NETWORK_EXPORTS = C4SRCENetworkExports()
+
+    def __init__(self, description, name: C4Name, tags: C4Tags, account: C4Account):
+        with ConfigManager.validate_and_source_configuration():
+            self.security_ids = C4SRCENetworkExports.get_security_ids()
+            self.subnet_ids = C4SRCENetworkExports.get_subnet_ids()
+            self.global_env_bucket = C4AppConfigExports.get_env_bucket()
+            env_name = ConfigManager.get_config_setting(Settings.ENV_NAME)
+            self.trial_creds = get_trial_creds(env_name)
+            # Validated here so a bad value fails before anything is packaged; None = unrestricted.
+            self.api_source_cidrs = configured_source_cidrs()
+            # foursight.managed_check_queue / least_privilege_iam / schedules_enabled; all off = chalice as is.
+            self.runtime_options = configured_runtime_options()
+            if self.runtime_options.least_privilege_iam:
+                search_domain_from_url(ConfigManager.get_config_setting(Settings.FOURSIGHT_ES_URL, default=None))
+        # Skip C4FoursightSMAHTStack.__init__ (which re-runs the regular network lookup);
+        # call the grandparent (BaseC4Stack) directly with the values we just resolved.
+        BaseC4Stack.__init__(self, description=description, name=name, tags=tags, account=account)
+
+    def package_foursight_stack(self, args):
+        if args.foursight_identity:
+            identity = args.foursight_identity
+            PRINT(f"Using custom IDENTITY (via --foursight-identity) for FoursightSRCE deployment: {identity}")
+        else:
+            env_name = ConfigManager.get_config_setting(Settings.ENV_NAME)
+            identity = Names.foursight_application_configuration_secret(env_name)
+            PRINT(f"Using default Foursight IDENTITY for FoursightSRCE deployment: {identity}")
+        runtime_scope = None
+        if self.runtime_options.least_privilege_iam:
+            # Scoped to the identity actually deployed, so --foursight-identity moves the secret grant with it.
+            with ConfigManager.validate_and_source_configuration():
+                runtime_scope = configured_runtime_scope(identity, self.global_env_bucket, COMMON_REGION)
+        self.PackageDeploy.build_config_and_package(
+            args,
+            identity=identity,
+            stack_name=self.name.stack_name,
+            merge_template=args.merge_template,
+            output_file=args.output_file,
+            stage=args.stage,
+            trial=args.trial,
+            global_env_bucket=self.global_env_bucket,
+            security_ids=self.security_ids,
+            subnet_ids=self.subnet_ids,
+            trial_creds=self.trial_creds,
+            api_source_cidrs=self.api_source_cidrs,
+            runtime_options=self.runtime_options,
+            runtime_scope=runtime_scope,
+        )
+
+    class PackageDeploy(PackageDeploy_from_core):
+
+        CONFIG_BASE = foursight_config_base('foursight-smaht')
+        #: The git layer the deployed SRCE Foursight functions (python3.11, Amazon Linux 2) use. foursight-core
+        #: 5.10 defaults to an Amazon Linux 2023 layer in another account; 5.8 defaulted to this one.
+        CONFIG_BASE['layers'] = ['arn:aws:lambda:us-east-1:553035198032:layer:git:11']
+
+        config_dir = dirname(dirname(__file__))
+        PRINT(f"Config dir: {config_dir}")
+
+        @classmethod
+        def build_config_and_package(cls, args, **kwargs):
+            api_source_cidrs = kwargs.pop('api_source_cidrs', None)
+            runtime_options = kwargs.pop('runtime_options', None)
+            runtime_scope = kwargs.pop('runtime_scope', None)
+            with build_pinned_package(copy.deepcopy(cls.CONFIG_BASE), args, api_source_cidrs, **kwargs) as output:
+                if runtime_options is not None:
+                    stage = kwargs.get('stage') or args.stage
+                    template = apply_to_package(
+                        output, runtime_options, stack_name=kwargs['stack_name'], scope=runtime_scope,
+                        queue_name=check_queue_name(cls.CONFIG_BASE['app_name'], stage))
+                    if template:
+                        PRINT(f"Applied {', '.join(runtime_summary(runtime_options))} to sam.yaml")
