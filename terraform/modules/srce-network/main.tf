@@ -48,8 +48,8 @@ resource "aws_security_group" "this" {
   tags        = var.tags
   lifecycle {
     precondition {
-      condition     = length(distinct([var.application_vpc_id, var.db_vpc_id, var.compute_vpc_id])) == 3 && alltrue([for s in local.subnet_sets : length(s) >= 2 && length(s) <= 6]) && length(distinct(flatten(local.subnet_sets))) == length(flatten(local.subnet_sets))
-      error_message = "Supply three distinct IT VPCs and disjoint subnet sets (2-6 each). IDs do not prove live membership/AZ/routing."
+      condition     = length(distinct([var.application_vpc_id, var.db_vpc_id, var.compute_vpc_id])) == 3 && alltrue([for s in local.subnet_sets : length(s) >= 1 && length(s) <= 6]) && length(distinct(flatten(local.subnet_sets))) == length(flatten(local.subnet_sets))
+      error_message = "Supply three distinct IT VPCs and disjoint subnet sets (1-6 each). IDs do not prove live membership/AZ/routing."
     }
   }
 }

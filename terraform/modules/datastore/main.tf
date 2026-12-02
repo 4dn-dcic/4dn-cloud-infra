@@ -198,7 +198,7 @@ resource "aws_kms_key" "s3" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid       = "Enable Admin IAM Policies"
         Effect    = "Allow"
@@ -215,7 +215,14 @@ resource "aws_kms_key" "s3" {
         Action   = ["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:DescribeKey"]
         Resource = "*"
       },
-    ]
+      ], var.variant == "srce" ? [{
+        Sid       = "Allow SRCE S3 upload role to use the key"
+        Effect    = "Allow"
+        Principal = { AWS = "*" }
+        Action    = ["kms:Decrypt", "kms:GenerateDataKey"]
+        Resource  = "*"
+        Condition = { ArnEquals = { "aws:PrincipalArn" = local.srce_upload_role_arn } }
+    }] : [])
   })
 }
 
@@ -261,6 +268,8 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "sse_s3" {
     apply_server_side_encryption_by_default {
       sse_algorithm = "AES256"
     }
+    # AWS provider v5 has no blocked_encryption_types field. AES256 alone does not enable SSE-C.
+    bucket_key_enabled = var.variant == "srce" ? false : null
   }
 }
 

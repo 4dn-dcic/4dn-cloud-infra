@@ -11,17 +11,25 @@ resource "aws_elasticache_subnet_group" "this" {
 }
 
 resource "aws_elasticache_replication_group" "this" {
-  replication_group_id       = coalesce(var.replication_group_id, "${var.env_name}-redis")
-  description                = "Pass additional options to the Redis Cluster"
-  engine                     = "redis"
-  engine_version             = var.engine_version
-  node_type                  = var.node_type
-  num_cache_clusters         = var.node_count
-  automatic_failover_enabled = false
-  at_rest_encryption_enabled = true
-  transit_encryption_enabled = true
-  auto_minor_version_upgrade = true
-  subnet_group_name          = aws_elasticache_subnet_group.this.name
-  security_group_ids         = [var.application_security_group_id]
-  tags                       = var.tags
+  replication_group_id        = coalesce(var.replication_group_id, "${var.env_name}-redis")
+  description                 = "Pass additional options to the Redis Cluster"
+  engine                      = "redis"
+  engine_version              = var.engine_version
+  node_type                   = var.node_type
+  preferred_cache_cluster_azs = var.preferred_az == null ? null : [var.preferred_az]
+  num_cache_clusters          = var.node_count
+  automatic_failover_enabled  = false
+  at_rest_encryption_enabled  = true
+  transit_encryption_enabled  = true
+  auto_minor_version_upgrade  = true
+  subnet_group_name           = aws_elasticache_subnet_group.this.name
+  security_group_ids          = [var.application_security_group_id]
+  tags                        = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = var.preferred_az == null || var.node_count == 1
+      error_message = "A preferred AZ requires one Redis cache cluster."
+    }
+  }
 }

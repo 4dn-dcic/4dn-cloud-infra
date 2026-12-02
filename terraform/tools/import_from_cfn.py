@@ -209,7 +209,7 @@ def _iam_address(prefix, logical_id, res_type):
         if "ecsrole" in lid:
             return f"{prefix}.aws_iam_role.ecs"
         if "devrole" in lid:
-            return f"{prefix}.aws_iam_role.dev"
+            return f"{prefix}.aws_iam_role.dev[0]"
         if "autoscalingrole" in lid:
             return f"{prefix}.aws_iam_role.autoscaling"
         if "flowlogrole" in lid:

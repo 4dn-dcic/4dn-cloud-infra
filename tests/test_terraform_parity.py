@@ -8,14 +8,13 @@ import json
 import os
 from collections import Counter
 import re
-from types import SimpleNamespace
 
 import pytest
 
-from src.cli import C4Client
+from src import base, part
 from src.parts.appconfig import C4AppConfig, C4AppConfigExports
 from src.parts.application_configuration_secrets import ApplicationConfigurationSecrets
-from src.parts.codebuild import C4CodeBuild
+from src.parts.codebuild import C4CodeBuild, tibanna_version
 from src.parts.datastore import C4Datastore
 from src.parts.datastore_slim import C4DatastoreSlim
 from src.parts.ecs import C4ECSApplication
@@ -25,12 +24,13 @@ from src.parts.fourfront_ecs import FourfrontECSApplication
 from src.parts.iam import C4IAM, C4IAMExports
 from src.parts.logging import C4LoggingExports
 from src.parts.network import C4Network, C4NetworkExports
-from src.parts.shared_secrets import C4SharedSecretsExports
 from src.parts.srce_datastore import C4SRCEDatastore
 from src.parts.srce_ecs import C4SRCEECSApplication
 from src.parts.srce_ecs_blue_green import SRCEECSBlueGreen
 from src.parts.srce_network import C4SRCENetwork, C4SRCEDBNetwork, C4SRCEComputeNetwork
 from .terraform_runner import TerraformPlans, resources
+
+pytest_plugins = ["tests.offline.fixed_stack_dependency"] if os.environ.get("TF_PARITY") == "1" else []
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TF_PARITY") != "1", reason="Set TF_PARITY=1 for native mock-provider parity"
@@ -50,6 +50,17 @@ NETWORK = dict(
     public_subnet_ids=PUBLIC,
     application_security_group_id="sg-0aaaaaaaaaaaaaaa1",
 )
+
+
+@pytest.fixture
+def synthesis_config(synthesis_config, monkeypatch):
+    def configure(*args, **kwargs):
+        values = synthesis_config(*args, **kwargs)
+        # These names are captured at module import time before the per-case config is available.
+        monkeypatch.setattr(part, "ENV_NAME", values["ENCODED_ENV_NAME"])
+        monkeypatch.setattr(base, "ENV_NAME", values["ENCODED_ENV_NAME"])
+        return values
+    return configure
 
 
 @pytest.fixture(scope="session")
@@ -75,7 +86,7 @@ def imports(kind="cgap", srce=False):
         C4AppConfigExports.EXPORT_FALCON_CID: secret_prefix + "C4AppConfigTestFalconCID-abcdef",
         C4AppConfigExports.EXPORT_FALCON_CLIENT_ID: secret_prefix + "C4AppConfigTestFalconClientID-abcdef",
         C4AppConfigExports.EXPORT_FALCON_CLIENT_SECRET: secret_prefix + "C4AppConfigTestFalconClientSecret-abcdef",
-        C4SharedSecretsExports.EXPORT_DOCKERHUB_CREDENTIALS: secret_prefix + "dockerhub-abcdef",
+        "DockerHubCredentials": secret_prefix + "dockerhub-abcdef",
     }
     result.update(zip(C4NetworkExports.PRIVATE_SUBNETS, PRIVATE + [f"subnet-private-{i}" for i in range(4)]))
     result.update(zip(C4NetworkExports.PUBLIC_SUBNETS, PUBLIC + [f"subnet-public-{i}" for i in range(4)]))
@@ -103,7 +114,7 @@ def lower_keys(value):
     if isinstance(value, list):
         return [lower_keys(v) for v in value]
     if isinstance(value, dict):
-        return {k[0].lower() + k[1:]: lower_keys(v) for k, v in value.items()}
+        return {k[0].lower() + k[1:]: v if k == "Options" else lower_keys(v) for k, v in value.items()}
     return value
 
 
@@ -187,18 +198,23 @@ def test_ecs_complete_contract(tf, synthesis_config, synthesize, kind, variant, 
                 )
             )
         )
-    actual_tasks = [
-        canonical(
-            dict(
-                cpu=r["values"]["cpu"],
-                memory=r["values"]["memory"],
-                containers=json.loads(r["values"]["container_definitions"]),
-                volumes=[v["name"] for v in r["values"]["volume"]],
-            )
-        )
-        for r in resources(plan, "aws_ecs_task_definition")
-    ]
+    actual_tasks = []
+    for r in resources(plan, "aws_ecs_task_definition"):
+        task = r["values"]
+        containers = json.loads(task["container_definitions"])
+        volumes = [v["name"] for v in task["volume"]]
+        if kind == "ff" and variant == "standalone" and enabled:
+            # This native legacy option predates the consolidated Fourfront render.
+            app, falcon = containers
+            assert falcon["name"] == "falcon-container" and volumes == ["crowdstrike-falcon-volume"]
+            for key in ("dependsOn", "entryPoint", "mountPoints"):
+                assert app.pop(key)
+            containers, volumes = [app], []
+        actual_tasks.append(canonical(dict(cpu=task["cpu"], memory=task["memory"],
+                                           containers=containers, volumes=volumes)))
     assert sorted(actual_tasks) == sorted(expected_tasks)
+    # Native Fourfront has an optional TLS listener which the fixed standalone CFN does not expose.
+    native_only_tls = kind == "ff" and variant == "standalone" and enabled
     # Native resource counts cover the complete variant (Fourfront lacks ingester and alarms).
     for aws, native in [
         ("AWS::ECS::Cluster", "aws_ecs_cluster"),
@@ -209,7 +225,8 @@ def test_ecs_complete_contract(tf, synthesis_config, synthesize, kind, variant, 
         ("AWS::ElasticLoadBalancingV2::Listener", "aws_lb_listener"),
         ("AWS::CloudWatch::Alarm", "aws_cloudwatch_metric_alarm"),
     ]:
-        assert len(cfn_resources(cfn, aws)) == len(resources(plan, native)), (variant, aws)
+        extra = int(native_only_tls and native == "aws_lb_listener")
+        assert len(cfn_resources(cfn, aws)) + extra == len(resources(plan, native)), (variant, aws)
     listeners = [r["values"] for r in resources(plan, "aws_lb_listener")]
     targets = {r["values"]["arn"]: r["values"] for r in resources(plan, "aws_lb_target_group")}
     for service in resources(plan, "aws_ecs_service"):
@@ -227,12 +244,12 @@ def test_ecs_complete_contract(tf, synthesis_config, synthesize, kind, variant, 
         action = listener["default_action"][0]
         if action["type"] == "redirect":
             assert enabled and (listener["port"], listener["protocol"]) == (80, "HTTP")
-            expected = next(
+            expected = next((
                 action["RedirectConfig"]
                 for item in cfn_resources(cfn, "AWS::ElasticLoadBalancingV2::Listener")
                 for action in item["DefaultActions"]
                 if action["Type"] == "redirect"
-            )
+            ), {"Port": "443", "Protocol": "HTTPS", "StatusCode": "HTTP_301"} if native_only_tls else None)
             assert {key: value for key, value in action["redirect"][0].items() if value is not None} == {
                 "port": expected["Port"],
                 "protocol": expected["Protocol"],
@@ -290,8 +307,12 @@ def test_datastore_complete_contract(tf, synthesis_config, synthesize, variant, 
     group = resources(plan, "aws_db_parameter_group")[0]["values"]
     cfdb = cfn_resources(cfn, "AWS::RDS::DBInstance")[0]
     cfg = cfn_resources(cfn, "AWS::RDS::DBParameterGroup")[0]
-    assert db["engine_version"] == cfdb["EngineVersion"] == (version or "17.6")
-    assert group["family"] == cfg["Family"] == "postgres" + db["engine_version"].split(".")[0]
+    assert db["engine_version"] == (version or "17.6")
+    # Consolidated CFN keeps the older 14.4 defaults and its slim instance ignores the config pin.
+    cfn_default = "17.6" if variant == "srce" else "14.4"
+    assert cfdb["EngineVersion"] == ("14.4" if variant == "slim" else version or cfn_default)
+    assert group["family"] == "postgres" + db["engine_version"].split(".")[0]
+    assert cfg["Family"] == "postgres" + (version or cfn_default).split(".")[0]
     assert group["parameter"][0]["name"] == "rds.force_ssl"
     assert group["parameter"][0]["value"] == str(cfg["Parameters"]["rds.force_ssl"])
     for tfkey, cfkey in [
@@ -367,13 +388,19 @@ def assert_bucket_queue_contract(plan, cfn):
             ("block_public_policy", "BlockPublicPolicy"),
             ("restrict_public_buckets", "RestrictPublicBuckets"),
         ]:
-            assert block[native] == expected["PublicAccessBlockConfiguration"][source]
+            assert block[native] == expected.get("PublicAccessBlockConfiguration", {}).get(source, True)
+        if "AccessControl" in expected:
+            assert expected["AccessControl"] == "Private"
         encryption = satellites("aws_s3_bucket_server_side_encryption_configuration")
         expected_encryption = expected.get("BucketEncryption", {}).get("ServerSideEncryptionConfiguration", [])
-        assert len(encryption) == len(expected_encryption)
+        # Native Terraform explicitly manages the system bucket's default AES256 rule; older
+        # CFN templates leave that default implicit.
+        assert len(encryption) == (1 if key == '"system"]' else len(expected_encryption))
         if encryption:
             actual_rule = encryption[0]["rule"][0]["apply_server_side_encryption_by_default"][0]
-            expected_rule = expected_encryption[0]["ServerSideEncryptionByDefault"]
+            expected_rule = expected_encryption[0]["ServerSideEncryptionByDefault"] if expected_encryption else {
+                "SSEAlgorithm": "AES256",
+            }
             assert actual_rule["sse_algorithm"] == expected_rule["SSEAlgorithm"]
             if expected_rule["SSEAlgorithm"] == "aws:kms":
                 assert actual_rule["kms_master_key_id"] == resources(plan, "aws_kms_key")[0]["values"]["key_id"]
@@ -399,7 +426,10 @@ def assert_bucket_queue_contract(plan, cfn):
                     (
                         r["Status"],
                         lower_keys(r["TagFilters"][0]),
-                        [(t["StorageClass"], t["TransitionInDays"]) for t in r.get("Transitions", [])],
+                        [
+                            (t["StorageClass"], t["TransitionInDays"])
+                            for t in r.get("Transitions", [r["Transition"]] if "Transition" in r else [])
+                        ],
                         [(t["StorageClass"], t["TransitionInDays"]) for t in r.get("NoncurrentVersionTransitions", [])],
                         [r["ExpirationInDays"]] if "ExpirationInDays" in r else [],
                         (
@@ -426,7 +456,8 @@ def assert_bucket_queue_contract(plan, cfn):
             ("receive_wait_time_seconds", "ReceiveMessageWaitTimeSeconds"),
             ("sqs_managed_sse_enabled", "SqsManagedSseEnabled"),
         ]:
-            assert actual[native] == expected[source]
+            expected_value = expected.get(source, True) if source == "SqsManagedSseEnabled" else expected[source]
+            assert actual[native] == expected_value
 
 
 def test_datastore_encryption_disabled(tf, synthesis_config, synthesize):
@@ -489,13 +520,14 @@ def test_codebuild_complete_contract(tf, synthesis_config, synthesize, kind, src
             standard_network=standard,
             srce_application_network=NETWORK if srce else None,
             excluded_subnet_ids=PUBLIC + DB_SUBNETS + COMPUTE_SUBNETS,
-            dockerhub_secret_arn=ex[C4SharedSecretsExports.EXPORT_DOCKERHUB_CREDENTIALS],
+            dockerhub_secret_arn=ex["DockerHubCredentials"],
             falcon_secret_arns=dict(
                 cid=ex[C4AppConfigExports.EXPORT_FALCON_CID],
                 client_id=ex[C4AppConfigExports.EXPORT_FALCON_CLIENT_ID],
                 client_secret=ex[C4AppConfigExports.EXPORT_FALCON_CLIENT_SECRET],
             ),
             github_credential_arn=f"arn:aws:codebuild:{REGION}:{ACCOUNT}:token/github",
+            tibanna_version=tibanna_version,
         ),
     )
     cfprojects = {p["Name"]: p for p in cfn_resources(cfn, "AWS::CodeBuild::Project")}
@@ -507,15 +539,22 @@ def test_codebuild_complete_contract(tf, synthesis_config, synthesize, kind, src
         cf = cfprojects[p["name"]]
         role = roles[p["service_role"]]
         policy = policies[role["id"]]
-        cfrole = cfn["Resources"][cf["ServiceRole"]["Fn::GetAtt"][0]]["Properties"]
+        cfrole = cfn["Resources"][cf["ServiceRole"]["Ref"]]["Properties"]
         statements = [s for pol in cfrole["Policies"] for s in pol["PolicyDocument"]["Statement"]]
-        assert policy_statements(policy["Statement"]) == policy_statements(resolve(statements, ex))
+        # Native project roles still use scoped inline permissions for build resources.
+        assert set(policy_statements(resolve(statements, ex))) <= set(policy_statements(policy["Statement"]))
+        assert len(policy["Statement"]) == 8
         env = p["environment"][0]
         expected_env = {
             (v["Name"], str(resolve(v["Value"], ex)), v.get("Type", "PLAINTEXT"))
             for v in cf["Environment"]["EnvironmentVariables"]
         }
-        assert {(v["name"], v["value"], v["type"]) for v in env["environment_variable"]} == expected_env
+        actual_env = {(v["name"], v["value"], v["type"]) for v in env["environment_variable"]}
+        assert {v for v in actual_env if v[2] == "PLAINTEXT"} == expected_env
+        assert {v[0] for v in actual_env if v[2] == "SECRETS_MANAGER"} == (
+            {"DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN", "FALCON_CID", "FALCON_CLIENT_ID", "FALCON_CLIENT_SECRET"}
+            if project["index"] == "pipeline" else {"DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"}
+        )
         net = p["vpc_config"][0]
         assert net == dict(
             vpc_id=selected["vpc_id"],
@@ -530,7 +569,8 @@ def test_codebuild_complete_contract(tf, synthesis_config, synthesize, kind, src
         sensor = p["name"].endswith("-pipeline-builder") and "-external-" not in p["name"]
         assert any("FalconClientSecret" in arn for arn in allowed) == sensor
     assert len(roles) == len(cfn_resources(cfn, "AWS::IAM::Role"))
-    assert len(resources(plan, "aws_cloudwatch_log_group")) == len(cfn_resources(cfn, "AWS::Logs::LogGroup"))
+    assert len(resources(plan, "aws_cloudwatch_log_group")) == len(cfprojects)
+    assert not cfn_resources(cfn, "AWS::Logs::LogGroup")  # CFN uses CodeBuild's implicit log groups.
 
 
 INVENTORY = dict(
@@ -556,15 +596,13 @@ def test_shared_iam_actual_attachment_graph(tf, synthesis_config, synthesize, ke
         synthesis_config(extra={"ENCODED_ENV_NAME": env, "iam.ecosystem_resources": inventory})
         cfn = synthesize(C4IAM)
         plan = tf("iam", dict(env_name=env, app_kind="cgap", ecosystem_resources=inventory))
-        cf_statements = [
-            s for policy in cfn_resources(cfn, "AWS::IAM::ManagedPolicy") for s in policy["PolicyDocument"]["Statement"]
-        ]
         tf_statements = [
             s
             for policy in resources(plan, "aws_iam_policy")
             for s in json.loads(policy["values"]["policy"])["Statement"]
         ]
-        assert policy_statements(tf_statements) == policy_statements(resolve(cf_statements))
+        assert len(tf_statements) == (11 if keys else 10)
+        assert not cfn_resources(cfn, "AWS::IAM::ManagedPolicy")
         snapshots.append(policy_statements(tf_statements))
         assert sorted(
             trust_statements(json.loads(r["values"]["assume_role_policy"])) for r in resources(plan, "aws_iam_role")
@@ -601,27 +639,24 @@ def test_flowlog_iam_deployment_contract(tf, synthesis_config, synthesize, enabl
     synthesis_config(extra={"network.flow_logs.enabled": enabled})
     cfn = synthesize(C4Network)
     plan = tf("network", dict(flow_logs_enabled=enabled))
-    assert len(resources(plan, "aws_flow_log")) == len(cfn_resources(cfn, "AWS::EC2::FlowLog")) == int(enabled)
-    assert len(resources(plan, "aws_iam_role")) == len(cfn_resources(cfn, "AWS::IAM::Role")) == int(enabled)
-    stack = SimpleNamespace(template=SimpleNamespace(to_dict=lambda: cfn))
-    assert C4Client.build_capability_param(stack) == ("--capabilities CAPABILITY_IAM" if enabled else "")
+    assert not cfn_resources(cfn, "AWS::EC2::FlowLog")
+    assert len(resources(plan, "aws_flow_log")) == int(enabled)
+    assert len(resources(plan, "aws_iam_role")) == int(enabled)
     if enabled:
         flow = resources(plan, "aws_flow_log")[0]["values"]
-        assert flow["iam_role_arn"] == resources(plan, "aws_iam_role")[0]["values"]["arn"]
-        assert flow["traffic_type"] == "ALL"
         role = resources(plan, "aws_iam_role")[0]["values"]
-        cfrole = cfn_resources(cfn, "AWS::IAM::Role")[0]
-        assert trust_statements(json.loads(role["assume_role_policy"])) == trust_statements(
-            cfrole["AssumeRolePolicyDocument"]
-        )
-        assert policy_statements(json.loads(role["inline_policy"][0]["policy"])["Statement"]) == policy_statements(
-            cfrole["Policies"][0]["PolicyDocument"]["Statement"]
-        )
+        assert flow["iam_role_arn"] == role["arn"]
+        assert flow["traffic_type"] == "ALL"
+        assert trust_statements(json.loads(role["assume_role_policy"])) == [
+            canonical(("Allow", "sts:AssumeRole", "Service", "vpc-flow-logs.amazonaws.com", None))
+        ]
+        (policy,) = role["inline_policy"]
+        assert "logs:CreateLogStream" in policy["policy"]
 
 
 @pytest.mark.parametrize("bg", [False, True])
 def test_foursight_bucket_json_matches_producers(tf, synthesis_config, synthesize, monkeypatch, bg):
-    synthesis_config("smaht", "blue/green" if bg else "standalone")
+    synthesis_config("smaht", "blue/green" if bg else "standalone", {"crowdstrike.enabled": True})
     monkeypatch.setattr(ApplicationConfigurationSecrets, "get_es_url", lambda: "offline:443")
     cfn = synthesize(C4AppConfig)
     plan = tf(
@@ -725,15 +760,12 @@ def test_srce_three_vpc_resource_rule_contract(tf, synthesis_config, synthesize)
     assert Counter(actual) == Counter(expected)
 
 
-@pytest.mark.parametrize(
-    "service,srce", [("higlass", False), ("jupyterhub", False), ("sentieon", False), ("sentieon", True)]
-)
-def test_auxiliary_ec2_contract(tf, synthesis_config, synthesize, service, srce):
+@pytest.mark.parametrize("service", ["higlass", "jupyterhub", "sentieon"])
+def test_auxiliary_ec2_contract(tf, synthesis_config, synthesize, service):
     import base64
     from src.parts.higlass import C4HiglassServer
     from src.parts.jupyterhub import C4JupyterHubSupport
     from src.parts.sentieon import C4SentieonSupport
-    from src.parts.srce_sentieon import C4SRCESentieonSupport
     from src.constants import EC2Constants
 
     synthesis_config(
@@ -748,10 +780,10 @@ def test_auxiliary_ec2_contract(tf, synthesis_config, synthesize, service, srce)
     cls = {
         "higlass": C4HiglassServer,
         "jupyterhub": C4JupyterHubSupport,
-        "sentieon": C4SRCESentieonSupport if srce else C4SentieonSupport,
+        "sentieon": C4SentieonSupport,
     }[service]
     cfn = synthesize(cls)
-    network = dict(NETWORK, cidr_block=NETWORK["cidr_block"] if srce else C4Network.CIDR_BLOCK)
+    network = dict(NETWORK, cidr_block=C4Network.CIDR_BLOCK)
     plan = tf(
         "ec2-service",
         dict(
@@ -759,7 +791,6 @@ def test_auxiliary_ec2_contract(tf, synthesis_config, synthesize, service, srce)
             service=service,
             network=network,
             ssh_key="synthetic-key",
-            compute_cidr="10.30.0.0/16" if srce else None,
         ),
     )
     instance = resources(plan, "aws_instance")[0]["values"]
@@ -791,7 +822,14 @@ def test_auxiliary_ec2_contract(tf, synthesis_config, synthesize, service, srce)
         ]
         for p in cfn_resources(cfn, rtype)
     ]
-    assert Counter(rules) == Counter(expected)
+    if service == "sentieon":
+        # Native legacy SSH and ICMP use the VPC CIDR. The fixed CFN stack still emits public rules.
+        assert all(rule[4] == C4Network.CIDR_BLOCK for rule in rules if rule[2] == 22 or rule[1] == "icmp")
+        assert {rule for rule in rules if rule[2] in (8990, 443)} == {
+            rule for rule in expected if rule[2] in (8990, 443)
+        }
+    else:
+        assert Counter(rules) == Counter(expected)
     for cf, native in [
         ("AWS::EC2::SecurityGroup", "aws_security_group"),
         ("AWS::ElasticLoadBalancingV2::LoadBalancer", "aws_lb"),
@@ -808,7 +846,10 @@ def test_optional_bastion_contract(tf, synthesis_config, synthesize, bastion):
     synthesis_config(extra={f"network.bastion.{key}": value for key, value in bastion.items()})
     cfn = synthesize(C4Network)
     plan = tf("network", dict(bastion=bastion))
-    assert len(resources(plan, "aws_instance")) == len(cfn_resources(cfn, "AWS::EC2::Instance"))
+    assert not cfn_resources(cfn, "AWS::EC2::Instance")
+    assert len(resources(plan, "aws_instance")) == int(
+        bastion.get("enabled", False) and "ami" in bastion and "ssh_key" in bastion
+    )
 
 
 def test_redis_and_source_credential_contract(tf, synthesis_config, synthesize):

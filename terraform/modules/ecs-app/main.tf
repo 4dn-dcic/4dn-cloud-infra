@@ -20,7 +20,7 @@ locals {
     prefix        = local.fourfront ? (kind == "deployment" ? "cgap-deployment" : "fourfront-${kind}") : "${var.app_kind}-${kind}"
     falcon_prefix = "${local.fourfront ? "fourfront" : var.app_kind}-${kind}${local.blue_green ? c : ""}-falcon"
   }]]) : t.key => t }
-  services = { for k, t in local.tasks : k => t if contains(["portal", "indexer", "ingester"], t.kind) }
+  services = { for k, t in local.tasks : k => t if contains(["portal", "indexer", "ingester"], t.kind) && contains(local.open_colors, t.color) }
   log_options = { for k, t in local.tasks : k => {
     awslogs-group = var.log_groups[t.color], awslogs-region = var.region, awslogs-stream-prefix = t.prefix
   } }
@@ -28,29 +28,61 @@ locals {
     name             = local.container_names[t.kind]
     essential        = true
     image            = "${var.portal_repository_url}:${local.blue_green ? t.color : var.image_tag}"
-    logConfiguration = { logDriver = "awslogs", options = local.log_options[k] }
+    logConfiguration = jsondecode(local.firelens[k] ? jsonencode(local.splunk_log_options[k]) : jsonencode({ logDriver = "awslogs", options = local.log_options[k] }))
     environment = concat([
       { name = "IDENTITY", value = var.identities[t.color] }
       ], contains(["initial-deployment", "deployment"], t.kind) ? [{ name = "INITIAL_DEPLOYMENT", value = t.kind == "initial-deployment" ? "TRUE" : "" }] : [], [
       { name = "application_type", value = t.kind == "initial-deployment" ? "deployment" : t.kind }
-    ], local.fourfront || local.blue_green ? [{ name = "SQS_URL", value = "https://sqs.us-east-1.amazonaws.com/" }] : [])
-    }, t.kind == "portal" ? { portMappings = [{ containerPort = var.web_worker_port }] } : {}, jsondecode(var.crowdstrike.enabled ? jsonencode({
-      mountPoints = [{ sourceVolume = "crowdstrike-falcon-volume", containerPath = var.crowdstrike.mount_path, readOnly = true }]
-      entryPoint  = var.crowdstrike.entrypoint
-      dependsOn   = [{ containerName = "falcon-container", condition = "SUCCESS" }]
-  }) : "{}")) }
-  container_definitions = { for k, t in local.tasks : k => jsonencode(concat([local.app_containers[k]], var.crowdstrike.enabled ? [{
-    name             = "falcon-container", essential = false, image = var.crowdstrike.sensor_image
-    environment      = [{ name = "FALCONCTL_OPT_BACKEND", value = var.crowdstrike.backend }]
-    secrets          = [{ name = "FALCONCTL_OPT_FALCONCTL_CID", valueFrom = var.crowdstrike.cid_secret_arn }]
-    mountPoints      = [{ sourceVolume = "crowdstrike-falcon-volume", containerPath = var.crowdstrike.mount_path, readOnly = false }]
-    logConfiguration = { logDriver = "awslogs", options = merge(local.log_options[k], { awslogs-stream-prefix = t.falcon_prefix }) }
-  }] : [])) }
+      ], local.fourfront || local.blue_green ? [{ name = "SQS_URL", value = "https://sqs.us-east-1.amazonaws.com/" }] : [],
+      t.kind == "portal" && local.backend_tls ? [{ name = "NGINX_TLS_ENABLED", value = "true" }] : []
+    )
+    }, t.kind == "portal" ? { portMappings = [{ containerPort = local.portal_port }] } : {},
+    length(local.srce_secret_references[k]) == 0 ? {} : { secrets = local.srce_secret_references[k] },
+    { for key, value in {
+      mountPoints = [{ sourceVolume = "crowdstrike-falcon-volume", containerPath = local.falcon_mount, readOnly = true }]
+      entryPoint  = local.srce_falcon == null ? var.crowdstrike.entrypoint : local.srce_falcon.entrypoint
+    } : key => value if local.falcon[k] },
+    local.falcon[k] || local.firelens[k] ? {
+      dependsOn = concat(
+        local.falcon[k] ? [{ containerName = "falcon-container", condition = "SUCCESS" }] : [],
+        local.firelens[k] ? [{ containerName = "splunk-firelens", condition = "START" }] : [],
+      )
+    } : {},
+  ) }
+  container_definitions = { for k, t in local.tasks : k => jsonencode(concat(
+    [local.app_containers[k]],
+    local.falcon[k] ? [local.falcon_sidecars[k]] : [],
+    local.firelens[k] ? [local.firelens_sidecars[k]] : [],
+  )) }
 }
 resource "aws_ecs_cluster" "this" {
   for_each = local.colors
   name     = lookup(var.name_overrides, "cluster-${each.key}", "${var.env_name}-${each.key}")
   tags     = var.tags
+
+  lifecycle {
+    precondition {
+      condition = (!var.bootstrap_closed && !local.canary) || (
+        var.srce && local.blue_green && (!local.canary || (!var.bootstrap_closed && local.tls && length(var.desired_counts) == 0))
+      )
+      error_message = "Closed bootstrap and staging canary are exclusive SRCE blue/green modes; canary requires a certificate and fixed counts."
+    }
+    precondition {
+      condition     = length(local.invalid_canary_cidrs) == 0
+      error_message = "Canary CIDRs must be canonical public networks."
+    }
+    precondition {
+      condition = (
+        (!local.backend_tls && var.backend_tls != true && var.backend_tls_secret_arn == null) ||
+        (var.srce && (!local.backend_tls || (var.app_kind == "smaht" && var.backend_tls_secret_arn != null && (local.tls || var.bootstrap_closed))))
+      )
+      error_message = "Backend TLS is SRCE-only and requires SMaHT, the backend secret ARN, and an ALB certificate outside closed bootstrap."
+    }
+    precondition {
+      condition     = !local.observes || (var.srce && (!var.crowdstrike.enabled || local.srce_falcon != null))
+      error_message = "These sidecars require SRCE; FireLens cannot be combined with legacy Falcon wiring."
+    }
+  }
 }
 resource "aws_ecs_cluster_capacity_providers" "this" {
   for_each           = aws_ecs_cluster.this
@@ -68,7 +100,7 @@ resource "aws_ecs_task_definition" "this" {
   memory                   = local.sizes[each.value.kind].memory
   container_definitions    = local.container_definitions[each.key]
   dynamic "volume" {
-    for_each = var.crowdstrike.enabled ? [1] : []
+    for_each = local.falcon[each.key] ? [1] : []
     content { name = "crowdstrike-falcon-volume" }
   }
   tags = var.tags
@@ -77,10 +109,11 @@ resource "aws_security_group" "container" {
   description = "Container Security Group."
   vpc_id      = var.network.vpc_id
   ingress {
-    protocol    = "tcp"
-    from_port   = var.web_worker_port
-    to_port     = var.web_worker_port
-    cidr_blocks = [var.network.cidr_block]
+    protocol        = "tcp"
+    from_port       = local.portal_port
+    to_port         = local.portal_port
+    cidr_blocks     = local.backend_tls ? [] : [var.network.cidr_block]
+    security_groups = local.backend_tls ? [aws_security_group.lb.id] : []
   }
   # CFN leaves the EC2 default outbound rule intact; Terraform removes it unless explicit.
   egress {
@@ -94,15 +127,18 @@ resource "aws_security_group" "container" {
 resource "aws_security_group" "lb" {
   description = "Web load balancer security group."
   vpc_id      = var.network.vpc_id
-  dynamic "ingress" {
-    for_each = [80, 443]
-    content {
-      protocol    = "tcp"
-      from_port   = ingress.value
-      to_port     = ingress.value
-      cidr_blocks = ["0.0.0.0/0"]
-    }
-  }
+  # The provider requires an explicit empty list to remove existing inline rules.
+  ingress = [for port, sources in local.lb_ingress : {
+    protocol         = "tcp"
+    from_port        = tonumber(port)
+    to_port          = tonumber(port)
+    cidr_blocks      = sources.ipv4
+    ipv6_cidr_blocks = sources.ipv6
+    prefix_list_ids  = sources.prefix_list == null ? [] : [sources.prefix_list]
+    security_groups  = []
+    self             = false
+    description      = null
+  }]
   egress {
     protocol    = "-1"
     from_port   = 0
@@ -131,15 +167,16 @@ resource "aws_lb" "this" {
 }
 resource "aws_lb_target_group" "portal" {
   for_each    = local.colors
-  name        = lookup(var.name_overrides, "target-${each.key}", local.blue_green ? "TargetGroupApplication${title(each.key)}" : (local.fourfront ? "TargetGroup${replace(var.env_name, "-", "")}" : "TargetGroupPortal"))
-  port        = var.web_worker_port
-  protocol    = "HTTP"
+  name        = lookup(var.name_overrides, "target-${each.key}", "${local.blue_green ? "TargetGroupApplication${title(each.key)}" : (local.fourfront ? "TargetGroup${replace(var.env_name, "-", "")}" : "TargetGroupPortal")}${local.backend_tls ? "Https" : ""}")
+  port        = local.portal_port
+  protocol    = local.portal_protocol
   target_type = "ip"
-  vpc_id      = var.network.vpc_id
+  lifecycle { create_before_destroy = true }
+  vpc_id = var.network.vpc_id
   health_check {
     interval = 60
     path     = "/health?format=json"
-    protocol = "HTTP"
+    protocol = local.portal_protocol
     timeout  = 10
     matcher  = "200"
   }
@@ -153,7 +190,7 @@ resource "aws_lb_target_group" "portal" {
 # This listener always FORWARDS. Its port changes with TLS, but the service dependency never
 # points only to a redirect. B1: association with the target group exists before ECS starts.
 resource "aws_lb_listener" "forward" {
-  for_each          = local.colors
+  for_each          = local.open_colors
   load_balancer_arn = aws_lb.this[each.key].arn
   port              = local.tls ? 443 : 80
   protocol          = local.tls ? "HTTPS" : "HTTP"
@@ -165,7 +202,7 @@ resource "aws_lb_listener" "forward" {
   }
 }
 resource "aws_lb_listener" "redirect" {
-  for_each          = local.tls ? local.colors : toset([])
+  for_each          = local.tls ? local.open_colors : toset([])
   load_balancer_arn = aws_lb.this[each.key].arn
   port              = 80
   protocol          = "HTTP"
@@ -183,7 +220,7 @@ resource "aws_ecs_service" "this" {
   name                = lookup(var.name_overrides, "service-${each.key}", "${var.env_name}-${each.key}")
   cluster             = aws_ecs_cluster.this[each.value.color].id
   task_definition     = aws_ecs_task_definition.this[each.key].arn
-  desired_count       = local.counts[each.value.kind]
+  desired_count       = local.canary ? 1 : local.counts[each.value.kind]
   scheduling_strategy = "REPLICA"
   network_configuration {
     subnets          = var.network.private_subnet_ids
@@ -194,7 +231,7 @@ resource "aws_ecs_service" "this" {
     for_each = each.value.kind == "portal" ? [1] : []
     content {
       container_name   = local.container_names.portal
-      container_port   = var.web_worker_port
+      container_port   = local.portal_port
       target_group_arn = aws_lb_target_group.portal[each.value.color].arn
     }
   }
@@ -205,7 +242,7 @@ resource "aws_ecs_service" "this" {
   }
   capacity_provider_strategy {
     capacity_provider = "FARGATE_SPOT"
-    base              = each.value.kind == "portal" ? (local.fourfront || local.blue_green ? 8 : 2) : (each.value.kind == "indexer" ? 4 : 0)
+    base              = local.canary && each.value.kind != "ingester" ? 1 : each.value.kind == "portal" ? (local.fourfront || local.blue_green ? 8 : 2) : (each.value.kind == "indexer" ? 4 : 0)
     weight            = each.value.kind == "ingester" ? 0 : 1
   }
   depends_on = [aws_lb_listener.forward, aws_ecs_cluster_capacity_providers.this]

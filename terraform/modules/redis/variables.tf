@@ -34,3 +34,9 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "preferred_az" {
+  description = "Optional preferred cache AZ for a single-node deployment."
+  type        = string
+  default     = null
+}

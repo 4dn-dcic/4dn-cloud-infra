@@ -33,8 +33,9 @@ input. It is not a fourth account or a deployment prescription.
 ## Offline validation
 
 Install the locked Python dependencies (`make build`) and Terraform **1.15.8** for mock-provider
-tests. `tibanna` and `tibanna-ff` share a Python namespace: for the generic/SRCE matrix select the
-locked primary package after installation, as in `.github/workflows/terraform.yml`.
+tests. `tibanna` and `tibanna-ff` share a Python namespace. The Terraform workflow selects the
+primary distribution for its comparisons. The fixed CloudFormation fingerprints use the locked
+`tibanna-ff` version for the CodeBuild render. See [SRCE parity](SRCE.md).
 
 ```bash
 terraform/tools/validate.sh schema  # fmt check, init -backend=false -input=false, validate
@@ -51,9 +52,8 @@ configuration come from the actual modules. No real-provider plan/apply/import r
 CI disables the setup-terraform output wrapper: the harness captures verbose JSON plans itself,
 and duplicating every plan into `GITHUB_OUTPUT` can exhaust GitHub's step-output processor.
 
-`CAPTURE_CFN_DIR=.parity/synth` additionally saves deduplicated synthetic CFN templates for
-`cfn-lint`. Checkov is advisory; run offline with `--skip-download` and report its nonzero exit
-and findings rather than suppressing them. CI's advisory lint jobs preserve child exit statuses.
+Checkov is advisory. Run offline with `--skip-download` and report its nonzero exit and
+findings. CI's advisory lint jobs preserve child exit statuses.
 
 ```bash
 checkov -d terraform/modules --framework terraform --compact --skip-download

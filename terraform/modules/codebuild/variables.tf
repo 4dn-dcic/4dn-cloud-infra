@@ -33,13 +33,18 @@ variable "excluded_subnet_ids" {
   type        = set(string)
   default     = []
 }
-variable "dockerhub_secret_arn" { type = string }
+variable "dockerhub_secret_arn" {
+  type    = string
+  default = null
+}
 variable "falcon_secret_arns" {
-  type = object({ cid = string, client_id = string, client_secret = string })
+  type    = object({ cid = string, client_id = string, client_secret = string })
+  default = null
 }
 variable "github_credential_arn" {
   description = "Existing account CodeBuild GitHub SourceCredential ARN; manage/adopt it once, outside per-project state. Never a PAT value."
   type        = string
+  default     = null
 }
 variable "portal_repository" {
   type    = string
@@ -69,4 +74,38 @@ variable "role_name_overrides" {
 variable "tags" {
   type    = map(string)
   default = {}
+}
+
+variable "github_builders" {
+  description = "Create the auxiliary GitHub builders; false requires the GitLab portal source."
+  type        = bool
+  default     = true
+}
+
+variable "portal_source_type" {
+  description = "Self-managed GitLab uses an externally registered account credential."
+  type        = string
+  default     = "GITHUB"
+  validation {
+    condition     = contains(["GITHUB", "GITLAB_SELF_MANAGED"], var.portal_source_type)
+    error_message = "Portal source type must be GITHUB or GITLAB_SELF_MANAGED."
+  }
+}
+
+variable "portal_build_image" {
+  type    = string
+  default = "aws/codebuild/standard:6.0"
+}
+
+variable "portal_dhi" {
+  description = "Docker Hardened Images base image and existing registry credential secret name."
+  type        = object({ base_image = string, credentials_secret_name = string })
+  default     = null
+  validation {
+    condition = var.portal_dhi == null ? true : (
+      trimspace(var.portal_dhi.base_image) != "" &&
+      can(regex("^[A-Za-z0-9/_+=.@-]+$", var.portal_dhi.credentials_secret_name))
+    )
+    error_message = "Supply a nonempty DHI base image and valid Secrets Manager secret name."
+  }
 }

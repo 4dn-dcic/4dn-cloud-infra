@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG = {
     "app.kind": "cgap",
     "app.deploy": "standalone",
-    "ENCODED_ENV_NAME": "cgap-test",
+    # Match the CloudFormation CI's import-time name used in the fixed-stack baseline.
+    "ENCODED_ENV_NAME": "cgap-build",
     "account_number": "123456789012",
     "deploying_iam_user": "arn:aws:iam::123456789012:user/test",
 }

@@ -1,4 +1,7 @@
-# Current resource/configuration contract
+# Original Terraform resource comparison
+
+See [SRCE source parity](SRCE.md) for the consolidated comparison, current validation and residual gaps.
+The table and results below record the starting branch's historical comparison.
 
 Ground truth: current `src/parts/`, including the PR97 B1–B6/N2 corrections and merged PR100.
 The comparison is by resource graph and configuration, **not filename translation**.

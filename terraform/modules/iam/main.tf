@@ -290,7 +290,13 @@ resource "aws_iam_role_policy" "flowlog" {
 }
 
 # ---------------- dev user role (10 managed policies + 4 inline) ----------------
+moved {
+  from = aws_iam_role.dev
+  to   = aws_iam_role.dev[0]
+}
+
 resource "aws_iam_role" "dev" {
+  count              = var.omit_dev_role ? 0 : 1
   name               = local.dev_role_name
   assume_role_policy = local.assume_policies.dev
   tags               = var.tags
@@ -314,33 +320,51 @@ locals {
 }
 
 resource "aws_iam_role_policy_attachment" "dev_managed" {
-  for_each   = local.dev_managed_policy_arns
-  role       = aws_iam_role.dev.name
+  for_each   = var.omit_dev_role ? {} : local.dev_managed_policy_arns
+  role       = aws_iam_role.dev[0].name
   policy_arn = each.value
 }
 
+moved {
+  from = aws_iam_role_policy.dev_management
+  to   = aws_iam_role_policy.dev_management[0]
+}
+
 resource "aws_iam_role_policy" "dev_management" {
+  count  = var.omit_dev_role ? 0 : 1
   name   = "ECSManagementPolicy"
-  role   = aws_iam_role.dev.id
+  role   = aws_iam_role.dev[0].id
   policy = aws_iam_role_policy.ecs_management.policy
 }
 
+moved {
+  from = aws_iam_role_policy.dev_es
+  to   = aws_iam_role_policy.dev_es[0]
+}
+
 resource "aws_iam_role_policy" "dev_es" {
+  count  = var.omit_dev_role ? 0 : 1
   name   = "ECSESAccessPolicy"
-  role   = aws_iam_role.dev.id
+  role   = aws_iam_role.dev[0].id
   policy = aws_iam_policy.ecs_es.policy
 }
 
+moved {
+  from = aws_iam_role_policy.dev_s3
+  to   = aws_iam_role_policy.dev_s3[0]
+}
+
 resource "aws_iam_role_policy" "dev_s3" {
+  count  = var.omit_dev_role ? 0 : 1
   name   = "ECSS3Policy"
-  role   = aws_iam_role.dev.id
+  role   = aws_iam_role.dev[0].id
   policy = aws_iam_policy.ecs_s3.policy
 }
 
 resource "aws_iam_role_policy" "dev_kms" {
-  count  = length(var.ecosystem_resources.kms_keys) > 0 ? 1 : 0
+  count  = !var.omit_dev_role && length(var.ecosystem_resources.kms_keys) > 0 ? 1 : 0
   name   = "ECSKMSPolicy"
-  role   = aws_iam_role.dev.id
+  role   = aws_iam_role.dev[0].id
   policy = aws_iam_policy.ecs_kms[0].policy
 }
 

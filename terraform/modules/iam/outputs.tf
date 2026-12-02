@@ -22,7 +22,7 @@ output "autoscaling_role_name" {
 
 output "dev_role_name" {
   description = "Dev-user role name. Mirrors DEV_IAM_ROLE."
-  value       = aws_iam_role.dev.name
+  value       = one(aws_iam_role.dev[*].name)
 }
 
 output "s3_federator_user_name" {

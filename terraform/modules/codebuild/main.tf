@@ -1,11 +1,14 @@
 # Native projects; no build starts, source checkout, secret lookup or AWS discovery at synthesis.
 locals {
-  network    = var.srce_application_network != null ? var.srce_application_network : var.standard_network
-  blue_green = var.deployment_paradigm == "blue_green"
-  projects = merge({ for color in(local.blue_green ? ["blue", "green"] : ["standalone"]) : "portal-${color}" => {
+  network         = var.srce_application_network != null ? var.srce_application_network : var.standard_network
+  blue_green      = var.deployment_paradigm == "blue_green"
+  github_builders = var.github_builders
+  gitlab_portal   = var.portal_source_type == "GITLAB_SELF_MANAGED"
+  portal_projects = { for color in(local.blue_green ? ["blue", "green"] : ["standalone"]) : "portal-${color}" => {
     name = "${var.env_name}${local.blue_green ? "-${color}" : ""}", role = "portal", source = var.portal_repository, branch = var.portal_branch
     env  = { IMAGE_REPO_NAME = var.env_name, IMAGE_TAG = local.blue_green ? color : var.image_tag }
-    } }, var.app_kind == "ff" ? {} : { pipeline = {
+  } }
+  github_projects = merge(var.app_kind == "ff" ? {} : { pipeline = {
     name   = "${var.env_name}-pipeline-builder", role = "pipeline"
     source = var.app_kind == "smaht" ? "https://github.com/smaht-dac/main-pipelines" : "https://github.com/dbmi-bgm/cgap-pipeline-main"
     branch = var.app_kind == "smaht" ? "main" : "v1.0.0"
@@ -18,13 +21,40 @@ locals {
     name = "${var.env_name}-tibanna-awsf-builder", role = "tibanna", source = "https://github.com/4dn-dcic/tibanna", branch = var.tibanna_version
     env  = { IMAGE_TAG = var.tibanna_version }
   } })
-  roles       = toset([for p in local.projects : p.role])
-  secret_arns = { for r in local.roles : r => concat([var.dockerhub_secret_arn], r == "pipeline" ? [var.falcon_secret_arns.cid, var.falcon_secret_arns.client_id, var.falcon_secret_arns.client_secret] : []) }
-  secret_env = { for r in local.roles : r => merge({
-    DOCKERHUB_USERNAME = "${var.dockerhub_secret_arn}:username", DOCKERHUB_TOKEN = "${var.dockerhub_secret_arn}:token"
-    }, r == "pipeline" ? {
-    FALCON_CID = var.falcon_secret_arns.cid, FALCON_CLIENT_ID = var.falcon_secret_arns.client_id, FALCON_CLIENT_SECRET = var.falcon_secret_arns.client_secret
-  } : {}) }
+  projects = merge(local.portal_projects, local.github_builders ? local.github_projects : {})
+  roles    = toset([for p in local.projects : p.role])
+  secret_arns = { for r in local.roles : r => concat(
+    r == "portal" && local.gitlab_portal ? [] : compact([var.dockerhub_secret_arn]),
+    r == "pipeline" && var.falcon_secret_arns != null ? [
+      var.falcon_secret_arns.cid, var.falcon_secret_arns.client_id, var.falcon_secret_arns.client_secret
+    ] : [],
+  ) }
+  secret_env = { for r in local.roles : r => merge(
+    !(r == "portal" && local.gitlab_portal) && var.dockerhub_secret_arn != null ? {
+      DOCKERHUB_USERNAME = "${var.dockerhub_secret_arn}:username"
+      DOCKERHUB_TOKEN    = "${var.dockerhub_secret_arn}:token"
+    } : {},
+    r == "pipeline" && var.falcon_secret_arns != null ? {
+      FALCON_CID           = var.falcon_secret_arns.cid
+      FALCON_CLIENT_ID     = var.falcon_secret_arns.client_id
+      FALCON_CLIENT_SECRET = var.falcon_secret_arns.client_secret
+    } : {},
+    r == "portal" && var.portal_dhi != null ? {
+      DHI_USERNAME = "${var.portal_dhi.credentials_secret_name}:username"
+      DHI_TOKEN    = "${var.portal_dhi.credentials_secret_name}:token"
+    } : {},
+  ) }
+  connection_statement = {
+    Effect = "Allow"
+    Action = flatten([
+      for service in ["codeconnections", "codestar-connections"] : [
+        for action in ["GetConnection", "GetConnectionToken", "UseConnection"] : "${service}:${action}"
+      ]
+    ])
+    Resource = [
+      for service in ["codeconnections", "codestar-connections"] : "arn:aws:${service}:${var.region}:${var.account_id}:connection/*"
+    ]
+  }
   # Exact current CodeBuild ECR scope (distinct from the shared runtime IAM inventory).
   fixed_repositories = ["falcon-sensor", "tibanna-awsf", "base", "fastqc", "md5", "upstream_gatk", "upstream_sentieon", "snv_germline_gatk", "snv_germline_granite", "snv_germline_misc", "snv_germline_tools", "snv_germline_vep", "snv_somatic", "cnv_germline", "manta", "sv_germline_granite", "sv_germline_tools", "sv_germline_vep", "ascat", "somatic_sentieon"]
   common_statements = [
@@ -47,9 +77,23 @@ resource "aws_iam_role_policy" "project" {
   for_each = local.roles
   name     = "CodeBuildAccess"
   role     = aws_iam_role.project[each.key].id
-  policy = jsonencode({ Version = "2012-10-17", Statement = concat(local.common_statements, [{
-    Effect = "Allow", Action = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"], Resource = local.secret_arns[each.key]
-  }]) })
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat(
+      local.common_statements,
+      length(local.secret_arns[each.key]) == 0 ? [] : [{
+        Effect   = "Allow"
+        Action   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+        Resource = local.secret_arns[each.key]
+      }],
+      each.key == "portal" && local.gitlab_portal ? [local.connection_statement] : [],
+      each.key == "portal" && var.portal_dhi != null ? [{
+        Effect   = "Allow"
+        Action   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+        Resource = ["arn:aws:secretsmanager:${var.region}:${var.account_id}:secret:${var.portal_dhi.credentials_secret_name}-??????"]
+      }] : [],
+    )
+  })
 }
 resource "aws_cloudwatch_log_group" "project" {
   for_each          = local.projects
@@ -66,11 +110,13 @@ resource "aws_codebuild_project" "this" {
   artifacts { type = "NO_ARTIFACTS" }
   environment {
     compute_type    = "BUILD_GENERAL1_MEDIUM"
-    image           = "aws/codebuild/standard:6.0"
+    image           = each.value.role == "portal" ? var.portal_build_image : "aws/codebuild/standard:6.0"
     type            = "LINUX_CONTAINER"
     privileged_mode = true
     dynamic "environment_variable" {
-      for_each = merge({ AWS_DEFAULT_REGION = var.region, AWS_ACCOUNT_ID = var.account_id }, each.value.env)
+      for_each = merge({ AWS_DEFAULT_REGION = var.region, AWS_ACCOUNT_ID = var.account_id }, each.value.env, each.value.role == "portal" && var.portal_dhi != null ? {
+        DHI_BASE_IMAGE = var.portal_dhi.base_image
+      } : {})
       content {
         name  = environment_variable.key
         value = environment_variable.value
@@ -87,12 +133,20 @@ resource "aws_codebuild_project" "this" {
     }
   }
   source {
-    type     = "GITHUB"
-    location = each.value.source
-    git_submodules_config { fetch_submodules = true }
-    auth {
-      type     = "OAUTH"
-      resource = var.github_credential_arn
+    type            = each.value.role == "portal" ? var.portal_source_type : "GITHUB"
+    location        = each.value.source
+    git_clone_depth = each.value.role == "portal" && local.gitlab_portal ? 1 : null
+
+    dynamic "git_submodules_config" {
+      for_each = each.value.role == "portal" && local.gitlab_portal ? [] : [1]
+      content { fetch_submodules = true }
+    }
+    dynamic "auth" {
+      for_each = each.value.role == "portal" && local.gitlab_portal ? [] : [1]
+      content {
+        type     = "OAUTH"
+        resource = var.github_credential_arn
+      }
     }
   }
   source_version = each.value.branch
@@ -108,6 +162,17 @@ resource "aws_codebuild_project" "this" {
     security_group_ids = [local.network.application_security_group_id]
   }
   lifecycle {
+    precondition {
+      condition     = local.github_builders || local.gitlab_portal
+      error_message = "Disabling GitHub builders requires a self-managed GitLab portal source."
+    }
+    precondition {
+      condition = local.gitlab_portal && !local.github_builders || (
+        var.github_credential_arn != null && var.dockerhub_secret_arn != null &&
+        (!contains(local.roles, "pipeline") || var.falcon_secret_arns != null)
+      )
+      error_message = "GitHub projects require a credential and DockerHub ARN, and the pipeline builder requires Falcon secret ARNs."
+    }
     precondition {
       condition     = try(length(local.network.private_subnet_ids) > 0 && length(setintersection(local.network.private_subnet_ids, var.excluded_subnet_ids)) == 0, false)
       error_message = "Select a complete Application network; its private subnets must not overlap public/DB/Compute subnets."
