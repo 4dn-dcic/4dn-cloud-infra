@@ -74,6 +74,10 @@ class Settings:
     ECS_STAGING_CANARY = 'ecs.staging_canary'
     ECS_STAGING_CANARY_SOURCE_PREFIX_LIST = 'ecs.staging_canary_source_prefix_list'
     ECS_STAGING_CANARY_SOURCE_CIDRS = 'ecs.staging_canary_source_cidrs'
+    # With the staging canary only: strict boolean; true also opens green (data) for a portal-only
+    # preview -- its two listeners and one portal service, admitted from the same single source -- while
+    # green keeps no indexer or ingester service. See docs/source/deploy_srce.rst.
+    ECS_STAGING_CANARY_GREEN_PORTAL = 'ecs.staging_canary_green_portal'
 
     # SRCE + SMaHT portal only: re-encrypt the ALB -> portal hop. ecs.backend_tls_secret_arn is the
     # complete ARN (with AWS's 6-character suffix) of an existing Secrets Manager JSON secret holding

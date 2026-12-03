@@ -342,6 +342,22 @@ alone, reachable only from a named source::
 * **Outputs.** Both ``ECSApplicationURL…`` outputs carry ``https://``, as in the normal stack.
   Green's URL serves nothing until it is opened.
 
+**Green portal preview.** With the canary on, ``"ecs.staging_canary_green_portal": true`` also opens
+green (data) for its portal alone, for example to preview the data portal from the VPN before a full
+opening:
+
+* **Green gets its HTTPS:443 and HTTP:80-redirect listeners and one portal service**, at the canary's
+  explicit count of 1. They use the same certificate, and the shared ALB security group admits them
+  from the canary's one source.
+* **Green still gets no indexer or ingester service**, so nothing the stack starts in green consumes a
+  queue. Index green by other means, and keep its queues apart from blue's (a distinct env name)
+  before green serves.
+* **From the running canary, the change set is exactly three Adds:** green's two listeners and its
+  portal service. There is no Modify and no Remove. The ALB security group, every task definition and
+  blue's services render unchanged.
+* **Rollback is removing the key.** Unset or ``false`` renders the canary byte-identically, which
+  removes only those three resources. Setting the key without ``ecs.staging_canary: true`` is an error.
+
 Backend (ALB to portal) TLS
 ---------------------------
 

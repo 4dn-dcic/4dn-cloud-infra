@@ -22,7 +22,8 @@ class SRCEECSBlueGreen(SRCEObservabilityMixin, SRCEBackendTLSMixin, SRCENetworkM
     config-driven container security group CIDR) lives in SRCENetworkMixin, shared with
     C4SRCEECSApplication. All blue/green cluster, task, service, load balancer, and alarm
     logic is inherited from ECSBlueGreen unchanged, except for the opt-in closed bootstrap
-    stage (ecs.bootstrap_closed) and staging canary (ecs.staging_canary) below, the opt-in backend
+    stage (ecs.bootstrap_closed), staging canary (ecs.staging_canary) and its green-portal preview
+    (ecs.staging_canary_green_portal) below, the opt-in backend
     TLS of SRCEBackendTLSMixin and the opt-in Falcon/Splunk sidecars of SRCEObservabilityMixin.
     """
     STACK_NAME_TOKEN = 'srce-ecs-blue-green'
@@ -102,12 +103,32 @@ class SRCEECSBlueGreen(SRCEObservabilityMixin, SRCEBackendTLSMixin, SRCENetworkM
             return 'prefix_list', prefix_list
         return 'cidrs', parse_source_cidrs(cidrs, key=Settings.ECS_STAGING_CANARY_SOURCE_CIDRS)
 
+    def staging_canary_green_portal(self) -> bool:
+        """ ecs.staging_canary_green_portal, parsed strictly. True extends the staging canary with a
+            portal-only preview of the other colour (green, data): its listeners and its portal service,
+            at the canary's explicit count, admitted from the canary's one source. Green still gets no
+            indexer or ingester service, so nothing it starts consumes a queue. It only applies on top
+            of the canary; set without it, it is an error rather than silently ignored. """
+        enabled = self._strict_bool(Settings.ECS_STAGING_CANARY_GREEN_PORTAL)
+        if enabled and not self.staging_canary():
+            raise ValueError(f'{Settings.ECS_STAGING_CANARY_GREEN_PORTAL} only applies with'
+                             f' {Settings.ECS_STAGING_CANARY}: true')
+        return enabled
+
     def colour_closed(self, colour: str) -> bool:
-        """ The staging canary opens STAGING_CANARY_COLOUR only; otherwise both colours follow
+        """ The staging canary opens STAGING_CANARY_COLOUR, and the other colour too (for its portal
+            alone, see colour_runs()) with the green-portal preview; otherwise both colours follow
             bootstrap_closed(). """
+        green_portal = self.staging_canary_green_portal()  # validated on every render
         if self.staging_canary():
-            return colour != self.STAGING_CANARY_COLOUR
+            return colour != self.STAGING_CANARY_COLOUR and not green_portal
         return super().colour_closed(colour)
+
+    def colour_runs(self, colour: str, application_type: str) -> bool:
+        """ The green-portal preview opens the non-staging colour for its portal service only. """
+        if colour != self.STAGING_CANARY_COLOUR and self.staging_canary() and self.staging_canary_green_portal():
+            return application_type == ApplicationTypes.PORTAL
+        return super().colour_runs(colour, application_type)
 
     def ecs_lb_security_group(self) -> SecurityGroup:
         """ In the closed bootstrap stage the (permanent) ALB security group keeps its logical id,

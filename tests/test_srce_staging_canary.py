@@ -149,3 +149,78 @@ def test_non_srce_blue_green_ignores_the_setting(synthesis_config, synthesize, k
     baseline = synthesize(ECSBlueGreen)
     synthesis_config(kind, 'blue/green', {**CANARY})
     assert synthesize(ECSBlueGreen) == baseline
+
+
+GREEN_PORTAL = {**CANARY, 'ecs.staging_canary_green_portal': 'true'}
+
+
+@pytest.mark.parametrize('kind', ['cgap', 'smaht'])
+def test_green_portal_preview_opens_green_portal_only(synthesis_config, synthesize, kind):
+    """ The preview adds green's two listeners and its portal service (count 1, on green's cluster and
+        target group) and nothing else for green: no indexer or ingester service, so nothing green
+        starts consumes a queue. Blue keeps its three canary services. """
+    template = render(synthesis_config, synthesize, GREEN_PORTAL, kind=kind)
+    services = of_type(template, 'AWS::ECS::Service')
+    green = {k: s for k, s in services.items() if 'green' in k}
+    assert len(services) == 4 and len(services) - len(green) == 3
+    ((key, portal),) = green.items()
+    assert 'Portal' in key
+    assert portal['Properties']['Cluster'] == {'Ref': f'{kind.capitalize()}Testgreen'}
+    assert portal['Properties']['DesiredCount'] == 1
+    assert max(item['Base'] for item in portal['Properties']['CapacityProviderStrategy']) == 1
+    (lb,) = portal['Properties']['LoadBalancers']
+    assert 'Green' in lb['TargetGroupArn']['Ref']
+    listeners = of_type(template, 'AWS::ElasticLoadBalancingV2::Listener')
+    assert sorted(listeners) == ['C4SRCEEcsBlueGreenMainLBHTTPSListenerblue',
+                                 'C4SRCEEcsBlueGreenMainLBHTTPSListenergreen',
+                                 'C4SRCEEcsBlueGreenMainLBListenerblue',
+                                 'C4SRCEEcsBlueGreenMainLBListenergreen']
+    (https,) = [lsn['Properties'] for k, lsn in listeners.items() if k.endswith('HTTPSListenergreen')]
+    assert https['LoadBalancerArn'] == {'Ref': 'C4SRCEEcsBlueGreenMaingreenLoadBalancer'}
+    assert https['Protocol'] == 'HTTPS' and https['Certificates'] == [{'CertificateArn': CERT}]
+    (http,) = [lsn['Properties'] for k, lsn in listeners.items() if k.endswith('MainLBListenergreen')]
+    assert http['DefaultActions'][0]['Type'] == 'redirect'
+
+
+@pytest.mark.parametrize('backend_tls', [{}, {'ecs.backend_tls_secret_arn': (
+        'arn:aws:secretsmanager:us-east-1:123456789012:secret:smaht-test/portal/nginx-tls-AbCdEf')}])
+def test_green_portal_preview_only_adds_to_the_canary(synthesis_config, synthesize, backend_tls):
+    """ From the running canary the preview is exactly three Adds (green's two listeners and portal
+        service) and every existing resource -- the ALB security group, every task definition and
+        blue's services -- renders identically, so the change set has no Modify or Remove. """
+    canary = render(synthesis_config, synthesize, {**CANARY, **backend_tls})['Resources']
+    preview = render(synthesis_config, synthesize, {**GREEN_PORTAL, **backend_tls})['Resources']
+    added = set(preview) - set(canary)
+    assert set(canary) <= set(preview)
+    assert sorted(added) == ['C4SRCEEcsBlueGreenMainLBHTTPSListenergreen', 'C4SRCEEcsBlueGreenMainLBListenergreen',
+                             'SmahtgreenPortalService']
+    assert all(preview[k] == canary[k] for k in canary)
+    if backend_tls:
+        assert preview['SmahtgreenPortalService']['Properties']['LoadBalancers'][0]['ContainerPort'] == 8443
+
+
+def test_green_portal_preview_off_is_the_canary(synthesis_config, synthesize):
+    """ Unset or false renders exactly the canary, so removing the key is the rollback. """
+    assert (render(synthesis_config, synthesize, {**CANARY, 'ecs.staging_canary_green_portal': 'false'})
+            == render(synthesis_config, synthesize, CANARY))
+
+
+@pytest.mark.parametrize('base', [
+    CLOSED, {'ecs.lb_certificate_arn': CERT},
+    {**CANARY, 'ecs.staging_canary': 'false', 'ecs.staging_canary_source_prefix_list': None}])
+def test_green_portal_preview_without_canary_is_rejected(synthesis_config, synthesize, base):
+    with pytest.raises(ValueError, match='only applies with ecs.staging_canary'):
+        render(synthesis_config, synthesize, {**base, 'ecs.staging_canary_green_portal': 'true'})
+
+
+def test_green_portal_preview_is_strict(synthesis_config, synthesize):
+    with pytest.raises(ValueError, match='must be true or false'):
+        render(synthesis_config, synthesize, {**CANARY, 'ecs.staging_canary_green_portal': 'yes'})
+
+
+@pytest.mark.parametrize('kind', ['cgap', 'smaht'])
+def test_non_srce_blue_green_ignores_the_green_portal_preview(synthesis_config, synthesize, kind):
+    synthesis_config(kind, 'blue/green', {'ecs.lb_certificate_arn': CERT})
+    baseline = synthesize(ECSBlueGreen)
+    synthesis_config(kind, 'blue/green', {**GREEN_PORTAL})
+    assert synthesize(ECSBlueGreen) == baseline

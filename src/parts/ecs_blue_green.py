@@ -48,6 +48,12 @@ class ECSBlueGreen(C4ECSApplication):
             SRCEECSBlueGreen's staging canary opens blue alone. """
         return self.bootstrap_closed()
 
+    def colour_runs(self, colour: str, application_type: str) -> bool:
+        """ Whether an open colour gets the ECS service of one application type (ApplicationTypes.PORTAL,
+            INDEXER or INGESTER). Here every service of a colour follows colour_closed(), so every
+            non-SRCE template is unchanged; SRCEECSBlueGreen can open green for its portal alone. """
+        return not self.colour_closed(colour)
+
     def build_template(self, template: Template) -> Template:
         """ Builds the template containing two ECS environments. """
         if APP_DEPLOYMENT != DeploymentParadigm.BLUE_GREEN:
@@ -121,11 +127,10 @@ class ECSBlueGreen(C4ECSApplication):
         # Closed bootstrap stage: task definitions are still registered (inert; nothing schedules them),
         # but no ECS service -- the only thing in this template that starts tasks -- and no listener.
         for tag, (cluster, target_group, identity, log_export) in tags.items():
-            closed = self.colour_closed(tag)
             # Portal task/service
             portal_task = self.ecs_portal_task(image_tag=tag, log_group_export=log_export, identity=identity)
             template.add_resource(portal_task)
-            if not closed:
+            if self.colour_runs(tag, ApplicationTypes.PORTAL):
                 portal_service = self.ecs_portal_service(cluster_ref=Ref(cluster),
                                                          target_group_ref=Ref(target_group), image_tag=tag,
                                                          task_definition=Ref(portal_task))
@@ -134,7 +139,7 @@ class ECSBlueGreen(C4ECSApplication):
             # Indexer task/service
             indexer_task = self.ecs_indexer_task(image_tag=tag, log_group_export=log_export, identity=identity)
             template.add_resource(indexer_task)
-            if not closed:
+            if self.colour_runs(tag, ApplicationTypes.INDEXER):
                 indexer_service = self.ecs_indexer_service(cluster_ref=Ref(cluster), image_tag=tag,
                                                            task_definition=Ref(indexer_task))
                 template.add_resource(indexer_service)
@@ -142,7 +147,7 @@ class ECSBlueGreen(C4ECSApplication):
             # Ingester task/service
             ingester_task = self.ecs_ingester_task(image_tag=tag, log_group_export=log_export, identity=identity)
             template.add_resource(ingester_task)
-            if not closed:
+            if self.colour_runs(tag, ApplicationTypes.INGESTER):
                 ingester_service = self.ecs_ingester_service(
                     cluster_ref=Ref(cluster),
                     image_tag=tag, task_definition=Ref(ingester_task)

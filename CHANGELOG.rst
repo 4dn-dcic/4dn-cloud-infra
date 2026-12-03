@@ -204,6 +204,11 @@ Optional TLS listener and CrowdStrike Falcon sidecar (both off by default)
   entering it from the closed stage replaces nothing. Combining it with ``ecs.bootstrap_closed:
   true``, a missing certificate or source, an invalid source, count overrides, or a source left set
   while the canary is off are all errors. Unset or ``false`` renders every template unchanged.
+  ``ecs.staging_canary_green_portal: true`` (with the canary only) also opens green (data) for a
+  portal-only preview. Green gets its two listeners and one portal service at count 1, from the same
+  source. It gets no indexer or ingester service. From the canary, that is exactly three Adds, and
+  unset or ``false`` renders the canary unchanged. ``ECSBlueGreen`` gains a ``colour_runs()`` hook that
+  defaults to ``colour_closed()``, so non-SRCE templates are unchanged.
 
 * ``iam.omit_dev_role`` -- when ``true``, the IAM stack omits the legacy human-access
   ``<App>DevRole`` (account-root trust) and its ``ECSDevUserRole`` output, which no stack imports.
